@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Row, Transaction, TransactionBehavior,
+};
 
 use crate::paths::{
     compare_paths, decode_os_string, decode_path, drive_root, encode_os_str, encode_path,
@@ -13,7 +15,7 @@ use crate::paths::{
 };
 use crate::scanner::{Category, Entry, Mode, ScanResult};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const DEFAULT_PAGE_SIZE: u32 = 100;
 
 #[derive(Debug)]
@@ -159,9 +161,9 @@ impl Index {
             })?;
         }
 
-        let connection = Connection::open(path)?;
+        let mut connection = Connection::open(path)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        initialize_schema(&connection)?;
+        initialize_schema(&mut connection)?;
         Ok(Self { connection })
     }
 
@@ -464,8 +466,8 @@ impl Index {
     }
 }
 
-fn initialize_schema(connection: &Connection) -> Result<(), IndexError> {
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+fn initialize_schema(connection: &mut Connection) -> Result<(), IndexError> {
+    let version = user_version(connection)?;
     if version > SCHEMA_VERSION {
         return Err(IndexError::UnsupportedSchema(version));
     }
@@ -473,9 +475,46 @@ fn initialize_schema(connection: &Connection) -> Result<(), IndexError> {
         return Ok(());
     }
 
-    connection.execute_batch(
-        "BEGIN IMMEDIATE;
-         CREATE TABLE entries (
+    // Immediate locks the database before the version is re-read, so concurrent openers cannot
+    // both run a migration. Dropping the transaction on any error rolls the database back.
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match user_version(&transaction)? {
+        0 => create_schema(&transaction)?,
+        1 => migrate_v1_to_v2(&transaction)?,
+        SCHEMA_VERSION => return Ok(()),
+        other => return Err(IndexError::UnsupportedSchema(other)),
+    }
+    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn user_version(connection: &Connection) -> Result<i64, IndexError> {
+    Ok(connection.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+/// Rekeys every v1 row from its preserved `full_path`. Version 1 stored raw path encodings as
+/// identities, so stale rows are rebuilt with `path_key`. Rows are replayed in `full_path` order,
+/// so when several old rows share one identity, the last one in that order wins deterministically.
+fn migrate_v1_to_v2(transaction: &Transaction<'_>) -> Result<(), IndexError> {
+    let entries: Vec<Entry> = {
+        let mut statement = transaction.prepare(
+            "SELECT full_path, file_name, extension, size_bytes, modified_timestamp, category, mode \
+             FROM entries ORDER BY full_path ASC",
+        )?;
+        let rows = statement.query_map([], entry_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<Entry>>>()?
+    };
+    transaction.execute("DELETE FROM entries", [])?;
+    for entry in &entries {
+        insert_entry(transaction, entry)?;
+    }
+    Ok(())
+}
+
+fn create_schema(transaction: &Transaction<'_>) -> Result<(), IndexError> {
+    transaction.execute_batch(
+        "CREATE TABLE entries (
              mode TEXT NOT NULL CHECK (mode IN ('media', 'docs')),
              path_key BLOB NOT NULL,
              full_path BLOB NOT NULL,
@@ -506,12 +545,11 @@ fn initialize_schema(connection: &Connection) -> Result<(), IndexError> {
          CREATE TABLE mode_scan_state (
              mode TEXT PRIMARY KEY NOT NULL CHECK (mode IN ('media', 'docs')),
              completed_at_utc_seconds INTEGER NOT NULL
-         ) WITHOUT ROWID;
-         PRAGMA user_version = 1;
-         COMMIT;",
+         ) WITHOUT ROWID;",
     )?;
     Ok(())
 }
+
 
 fn insert_entry(transaction: &Transaction<'_>, entry: &Entry) -> Result<(), IndexError> {
     let key = path_key(&entry.full_path);
@@ -568,23 +606,18 @@ fn load_mode_paths(
     transaction: &Transaction<'_>,
     mode: Mode,
 ) -> Result<Vec<(Vec<u8>, PathBuf, PathBuf)>, IndexError> {
+    // parent_path holds an identity key, so the parent is derived from the decoded full_path.
     let mut statement =
-        transaction.prepare("SELECT path_key, full_path, parent_path FROM entries WHERE mode = ?1")?;
+        transaction.prepare("SELECT path_key, full_path FROM entries WHERE mode = ?1")?;
     let rows = statement.query_map(params![mode_key(mode)], |row| {
-        Ok((
-            row.get::<_, Vec<u8>>(0)?,
-            row.get::<_, Vec<u8>>(1)?,
-            row.get::<_, Vec<u8>>(2)?,
-        ))
+        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
     })?;
     let mut entries = Vec::new();
     for row in rows {
-        let (key, full_path, parent_path) = row?;
-        entries.push((
-            key,
-            decode_path(&full_path).map_err(|_| IndexError::InvalidPathEncoding)?,
-            decode_path(&parent_path).map_err(|_| IndexError::InvalidPathEncoding)?,
-        ));
+        let (key, full_path) = row?;
+        let full_path = decode_path(&full_path).map_err(|_| IndexError::InvalidPathEncoding)?;
+        let parent = full_path.parent().map(Path::to_path_buf).unwrap_or_default();
+        entries.push((key, full_path, parent));
     }
     Ok(entries)
 }

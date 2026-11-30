@@ -133,29 +133,40 @@ fn fold_ascii_unit(unit: u16) -> u16 {
     }
 }
 
+/// Normalized, ASCII-folded identity units. Each component contributes its folded units and a
+/// NUL terminator; paths cannot contain NUL, so the terminator keeps boundaries unambiguous.
+/// `Path::components` normalizes `/` and `\`, repeated separators, and trailing separators.
 pub fn ascii_fold_key(path: &Path) -> Vec<u16> {
-    #[cfg(windows)]
-    let units: Vec<u16> = {
-        use std::os::windows::ffi::OsStrExt;
-        path.as_os_str().encode_wide().collect()
-    };
-    #[cfg(not(windows))]
-    let units: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
-
-    units.into_iter().map(fold_ascii_unit).collect()
+    let mut units = Vec::new();
+    for component in path.components() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            units.extend(component.as_os_str().encode_wide().map(fold_ascii_unit));
+        }
+        #[cfg(not(windows))]
+        units.extend(
+            component
+                .as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .map(fold_ascii_unit),
+        );
+        units.push(0);
+    }
+    units
 }
 
-/// Identity key for deduplication and lookup. It uses the same tagged, lossless layout as
-/// `encode_path`, but ASCII letters are lowercased so ASCII case variants share one key.
-/// Non-ASCII code units and bytes are never changed. Use it only for identity and filters;
-/// display paths must still be stored and read with `encode_path`/`decode_path`.
+/// Identity key for deduplication and lookup. ASCII letters are lowercased and separators are
+/// normalized per component, so ASCII case and separator spellings share one key. Non-ASCII
+/// code units and bytes are never changed. Use it only for identity and filters; display paths
+/// must still be stored and read with `encode_path`/`decode_path`.
 pub fn path_key(path: &Path) -> Vec<u8> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         let mut bytes = vec![b'W'];
-        for unit in path.as_os_str().encode_wide() {
-            bytes.extend_from_slice(&fold_ascii_unit(unit).to_le_bytes());
+        for unit in ascii_fold_key(path) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
         }
         bytes
     }
@@ -164,14 +175,21 @@ pub fn path_key(path: &Path) -> Vec<u8> {
     {
         use std::os::unix::ffi::OsStrExt;
         let mut bytes = vec![b'U'];
-        bytes.extend(path.as_os_str().as_bytes().iter().map(u8::to_ascii_lowercase));
+        for component in path.components() {
+            bytes.extend(component.as_os_str().as_bytes().iter().map(u8::to_ascii_lowercase));
+            bytes.push(0);
+        }
         bytes
     }
 
     #[cfg(not(any(windows, unix)))]
     {
         let mut bytes = vec![b'T'];
-        bytes.extend_from_slice(path.to_string_lossy().to_ascii_lowercase().as_bytes());
+        for component in path.components() {
+            let text = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+            bytes.extend_from_slice(text.as_bytes());
+            bytes.push(0);
+        }
         bytes
     }
 }

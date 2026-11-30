@@ -3,9 +3,13 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::ffi::OsString;
 
-use rusqlite::Connection;
-use shiori::index::{Index, QueryFilter};
-use shiori::paths::{compare_paths, drive_root, path_key, PathRelation};
+use rusqlite::{params, Connection};
+use shiori::index::{Index, IndexError, QueryFilter};
+use shiori::paths::{
+    compare_paths, drive_root, encode_os_str, encode_path, path_key, PathRelation,
+};
+#[cfg(windows)]
+use shiori::paths::ascii_fold_key;
 use shiori::scanner::{Category, Entry, Mode, ScanResult};
 
 fn drive_for(_path: &Path) -> PathBuf {
@@ -656,3 +660,223 @@ fn database_round_trip_preserves_non_unicode_windows_paths_and_names() {
     assert_eq!(returned.full_path, path);
     assert_eq!(returned.file_name, name);
 }
+
+#[test]
+fn path_key_folds_ascii_case_and_keeps_component_boundaries_and_non_ascii_distinct() {
+    assert_eq!(
+        path_key(Path::new("root/Archive/Photo.JPG")),
+        path_key(Path::new("root/archive/photo.jpg"))
+    );
+    assert_ne!(path_key(Path::new("root/ab")), path_key(Path::new("root/a/b")));
+    assert_ne!(path_key(Path::new("root/Ä")), path_key(Path::new("root/ä")));
+    assert_eq!(
+        compare_paths(Path::new("root/Ä"), Path::new("root/ä")),
+        PathRelation::Ambiguous
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn path_key_normalizes_windows_separators_and_trailing_separators() {
+    let backslash = Path::new(r"C:\Folder\Photo.JPG");
+    let slash = Path::new("C:/folder//photo.jpg");
+    assert_eq!(path_key(backslash), path_key(slash));
+    assert_eq!(ascii_fold_key(backslash), ascii_fold_key(slash));
+    assert_eq!(compare_paths(backslash, slash), PathRelation::Equal);
+    assert_eq!(path_key(Path::new(r"C:\Folder\")), path_key(Path::new("C:/folder")));
+    assert_ne!(path_key(Path::new(r"C:\ab")), path_key(Path::new(r"C:\a\b")));
+}
+
+const V1_SCHEMA: &str = "
+    CREATE TABLE entries (
+        mode TEXT NOT NULL CHECK (mode IN ('media', 'docs')),
+        path_key BLOB NOT NULL,
+        full_path BLOB NOT NULL,
+        path_search TEXT NOT NULL,
+        file_name BLOB NOT NULL,
+        file_name_search TEXT NOT NULL,
+        extension TEXT NOT NULL,
+        extension_search TEXT NOT NULL,
+        parent_path BLOB NOT NULL,
+        parent_search TEXT NOT NULL,
+        drive_path BLOB NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        modified_timestamp INTEGER NOT NULL,
+        category TEXT NOT NULL CHECK (category IN ('image', 'video', 'document')),
+        PRIMARY KEY (mode, path_key)
+    ) WITHOUT ROWID;
+    CREATE INDEX entries_mode_name ON entries(mode, file_name_search);
+    CREATE INDEX entries_mode_extension ON entries(mode, extension_search);
+    CREATE INDEX entries_mode_category ON entries(mode, category);
+    CREATE INDEX entries_mode_parent ON entries(mode, parent_path);
+    CREATE INDEX entries_mode_drive ON entries(mode, drive_path);
+    CREATE INDEX entries_mode_modified ON entries(mode, modified_timestamp);
+    CREATE INDEX entries_path_order ON entries(path_key);
+    CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL) WITHOUT ROWID;
+    CREATE TABLE mode_scan_state (
+        mode TEXT PRIMARY KEY NOT NULL CHECK (mode IN ('media', 'docs')),
+        completed_at_utc_seconds INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    PRAGMA user_version = 1;
+";
+
+/// Writes a row the way schema version 1 did: raw `encode_path` bytes as the identity.
+fn insert_v1_row(connection: &Connection, full_path: &Path, size: i64, timestamp: i64) {
+    let file_name = full_path.file_name().unwrap();
+    let parent = full_path.parent().unwrap();
+    connection
+        .execute(
+            "INSERT INTO entries (
+                 mode, path_key, full_path, path_search, file_name, file_name_search,
+                 extension, extension_search, parent_path, parent_search, drive_path,
+                 size_bytes, modified_timestamp, category
+             ) VALUES ('media', ?1, ?2, ?3, ?4, ?5, 'jpg', 'jpg', ?6, ?7, ?8, ?9, ?10, 'image')",
+            params![
+                encode_path(full_path),
+                encode_path(full_path),
+                full_path.to_string_lossy().to_lowercase(),
+                encode_os_str(file_name),
+                file_name.to_string_lossy().to_lowercase(),
+                encode_path(parent),
+                parent.to_string_lossy().to_lowercase(),
+                encode_path(&drive_for(full_path)),
+                size,
+                timestamp,
+            ],
+        )
+        .unwrap();
+}
+
+#[test]
+fn version_one_database_is_rekeyed_on_open_and_keeps_settings_and_scan_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let root = directory.path().join("root");
+    let winner = root.join("archive").join("photo.jpg");
+    {
+        let connection = Connection::open(&database).unwrap();
+        connection.execute_batch(V1_SCHEMA).unwrap();
+        connection
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('consent_given', ?1)",
+                params![vec![1u8]],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO mode_scan_state (mode, completed_at_utc_seconds) VALUES ('media', 12345)",
+                [],
+            )
+            .unwrap();
+        insert_v1_row(&connection, &root.join("Archive").join("Photo.JPG"), 1, 100);
+        insert_v1_row(&connection, &winner, 2, 200);
+        insert_v1_row(&connection, &root.join("Other").join("Other.jpg"), 3, 300);
+        #[cfg(windows)]
+        insert_v1_row(
+            &connection,
+            Path::new(&format!("{}/Archive/photo.jpg", root.display())),
+            4,
+            400,
+        );
+    }
+
+    let index = Index::open(&database).unwrap();
+    let page = index.query(QueryFilter::new(Mode::Media)).unwrap();
+    assert_eq!(page.total, 2);
+    let rekeyed = page
+        .entries
+        .iter()
+        .find(|item| item.full_path == winner)
+        .unwrap();
+    assert_eq!(rekeyed.size_bytes, 2);
+    assert_eq!(rekeyed.modified_timestamp, 200);
+    assert!(index.consent_given().unwrap());
+    assert_eq!(
+        index
+            .scan_state(Mode::Media)
+            .unwrap()
+            .unwrap()
+            .completed_at_utc_seconds,
+        12345
+    );
+
+    let mut parent = QueryFilter::new(Mode::Media);
+    parent.parent_folder = Some(root.join("ARCHIVE"));
+    assert_eq!(index.query(parent).unwrap().total, 1);
+
+    let mut by_folder = QueryFilter::new(Mode::Media);
+    by_folder.parent_folder = Some(root.join("archive"));
+    assert_eq!(index.query(by_folder).unwrap().total, 1);
+    drop(index);
+
+    let raw = Connection::open(&database).unwrap();
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    let stored_key: Vec<u8> = raw
+        .query_row(
+            "SELECT path_key FROM entries WHERE full_path = ?1",
+            params![encode_path(&winner)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_key, path_key(&winner));
+}
+
+#[test]
+fn failed_version_one_migration_rolls_back_and_leaves_database_unchanged() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let good = directory.path().join("root").join("good.jpg");
+    {
+        let connection = Connection::open(&database).unwrap();
+        connection.execute_batch(V1_SCHEMA).unwrap();
+        insert_v1_row(&connection, &good, 1, 1);
+        connection
+            .execute(
+                "INSERT INTO entries (
+                     mode, path_key, full_path, path_search, file_name, file_name_search,
+                     extension, extension_search, parent_path, parent_search, drive_path,
+                     size_bytes, modified_timestamp, category
+                 ) VALUES ('media', X'FF02', X'FF', '', X'FF', '', 'jpg', 'jpg', X'FF', '', X'FF', 1, 1, 'image')",
+                [],
+            )
+            .unwrap();
+    }
+
+    let result = Index::open(&database);
+    assert!(matches!(result, Err(IndexError::Sqlite(_))));
+
+    let raw = Connection::open(&database).unwrap();
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    let count: i64 = raw
+        .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+    let stale_key: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM entries WHERE path_key = ?1",
+            params![encode_path(&good)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stale_key, 1);
+}
+
+#[test]
+fn future_schema_version_is_rejected_without_migration() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    Connection::open(&database)
+        .unwrap()
+        .pragma_update(None, "user_version", 3)
+        .unwrap();
+
+    let result = Index::open(&database);
+    assert!(matches!(result, Err(IndexError::UnsupportedSchema(3))));
+}
+
