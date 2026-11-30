@@ -40,11 +40,11 @@ pub fn compare_paths(path: &Path, root: &Path) -> PathRelation {
 
         let left_text = left.to_string_lossy();
         let right_text = right.to_string_lossy();
-        if left_text.eq_ignore_ascii_case(&right_text) {
-            return PathRelation::Ambiguous;
-        }
         if !left_text.is_ascii() || !right_text.is_ascii() {
             return PathRelation::Ambiguous;
+        }
+        if left_text.eq_ignore_ascii_case(&right_text) {
+            continue;
         }
 
         return PathRelation::Disjoint;

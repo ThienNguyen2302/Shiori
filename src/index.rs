@@ -8,8 +8,8 @@ use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
 
 use crate::paths::{
-    compare_paths, decode_os_string, decode_path, encode_os_str, encode_path, is_absolute_path,
-    PathRelation,
+    compare_paths, decode_os_string, decode_path, drive_root, encode_os_str, encode_path,
+    is_absolute_path, PathRelation,
 };
 use crate::scanner::{Category, Entry, Mode, ScanResult};
 
@@ -34,6 +34,7 @@ pub enum IndexError {
     OffsetTooLarge,
     ClockBeforeEpoch,
     RelativeSubtree(PathBuf),
+    UnverifiedRemoval(&'static str),
 }
 
 impl fmt::Display for IndexError {
@@ -69,6 +70,9 @@ impl fmt::Display for IndexError {
                 "A relative path cannot be used to remove an indexed subtree: '{}'.",
                 path.display()
             ),
+            Self::UnverifiedRemoval(message) => {
+                write!(formatter, "The missing-subtree removal was refused: {message}.")
+            }
         }
     }
 }
@@ -306,13 +310,31 @@ impl Index {
         Ok(report)
     }
 
+    /// `verified_drive` must be a drive root such as `C:\`. Nothing is deleted if the
+    /// arguments are not verifiably consistent.
     pub fn remove_missing_subtree(
         &mut self,
-        path: impl AsRef<Path>,
+        missing_path: impl AsRef<Path>,
+        verified_parent: impl AsRef<Path>,
+        verified_drive: impl AsRef<Path>,
     ) -> Result<RemovalReport, IndexError> {
-        let root = path.as_ref();
-        if !is_absolute_path(root) {
-            return Err(IndexError::RelativeSubtree(root.to_path_buf()));
+        let missing_path = missing_path.as_ref();
+        let verified_parent = verified_parent.as_ref();
+        let verified_drive = verified_drive.as_ref();
+        for path in [missing_path, verified_parent, verified_drive] {
+            if !is_absolute_path(path) {
+                return Err(IndexError::RelativeSubtree(path.to_path_buf()));
+            }
+        }
+        if compare_paths(missing_path, verified_parent) != PathRelation::Descendant {
+            return Err(IndexError::UnverifiedRemoval(
+                "the missing path is not strictly inside the verified parent",
+            ));
+        }
+        if compare_paths(&drive_root(missing_path), verified_drive) != PathRelation::Equal {
+            return Err(IndexError::UnverifiedRemoval(
+                "the missing path is not on the verified drive",
+            ));
         }
 
         let transaction = self.connection.transaction()?;
@@ -335,17 +357,27 @@ impl Index {
 
         let mut report = RemovalReport::default();
         for (mode, key, indexed_path) in candidates {
-            match compare_paths(&indexed_path, root) {
-                PathRelation::Equal | PathRelation::Descendant => {
-                    transaction.execute(
-                        "DELETE FROM entries WHERE mode = ?1 AND path_key = ?2",
-                        params![mode, key],
-                    )?;
-                    report.removed += 1;
+            match compare_paths(&indexed_path, missing_path) {
+                PathRelation::Ancestor | PathRelation::Disjoint => continue,
+                PathRelation::Ambiguous => {
+                    report.preserved_ambiguous += 1;
+                    continue;
                 }
-                PathRelation::Ambiguous => report.preserved_ambiguous += 1,
-                PathRelation::Ancestor | PathRelation::Disjoint => {}
+                PathRelation::Equal | PathRelation::Descendant => {}
             }
+            let verified = compare_paths(&indexed_path, verified_parent)
+                == PathRelation::Descendant
+                && compare_paths(&drive_root(&indexed_path), verified_drive)
+                    == PathRelation::Equal;
+            if !verified {
+                report.preserved_ambiguous += 1;
+                continue;
+            }
+            transaction.execute(
+                "DELETE FROM entries WHERE mode = ?1 AND path_key = ?2",
+                params![mode, key],
+            )?;
+            report.removed += 1;
         }
         transaction.commit()?;
         Ok(report)

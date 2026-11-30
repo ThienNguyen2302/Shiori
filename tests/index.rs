@@ -5,7 +5,7 @@ use std::ffi::OsString;
 
 use rusqlite::Connection;
 use shiori::index::{Index, QueryFilter};
-use shiori::paths::{compare_paths, PathRelation};
+use shiori::paths::{compare_paths, drive_root, encode_path, PathRelation};
 use shiori::scanner::{Category, Entry, Mode, ScanResult};
 
 fn drive_for(_path: &Path) -> PathBuf {
@@ -153,7 +153,9 @@ fn parent_components_are_ambiguous_and_never_remove_indexed_entries() {
     index
         .reconcile(scanned(Mode::Media, vec![item.clone()], vec![root.clone()]))
         .unwrap();
-    let report = index.remove_missing_subtree(&root).unwrap();
+    let report = index
+        .remove_missing_subtree(&root, directory.path(), drive_root(directory.path()))
+        .unwrap();
     assert_eq!(report.removed, 0);
     assert_eq!(report.preserved_ambiguous, 1);
 
@@ -170,12 +172,43 @@ fn parent_components_are_ambiguous_and_never_remove_indexed_entries() {
     assert_eq!(items, vec![item]);
 }
 
+#[cfg(windows)]
+#[test]
+fn removal_preserves_entries_when_verified_drive_differs() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let folder = root.join("Gone");
+    let item = entry(&folder.join("keep.jpg"), Mode::Media, Category::Image, 1);
+    let mut index = Index::open(root.join("index.sqlite")).unwrap();
+    index
+        .reconcile(scanned(
+            Mode::Media,
+            vec![item.clone()],
+            vec![folder.clone()],
+        ))
+        .unwrap();
+
+    let other_drive = if drive_root(root) == PathBuf::from(r"D:\") {
+        PathBuf::from(r"E:\")
+    } else {
+        PathBuf::from(r"D:\")
+    };
+    assert!(index
+        .remove_missing_subtree(&folder, root, &other_drive)
+        .is_err());
+    assert_eq!(
+        index.query(QueryFilter::new(Mode::Media)).unwrap().entries,
+        vec![item]
+    );
+}
+
 #[test]
 fn query_searches_filters_and_pages_stably_with_mode_isolation() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let folder_a = root.join("Archive");
     let folder_b = root.join("archive");
+    let page_folder = root.join("Pages");
     let files = [
         entry(
             &folder_a.join("Summer Photo.JPG"),
@@ -202,12 +235,21 @@ fn query_searches_filters_and_pages_stably_with_mode_isolation() {
             1_705_276_800,
         ),
     ];
+    let page_entries = [
+        entry(&page_folder.join("Zulu.jpg"), Mode::Media, Category::Image, 1_710_460_800),
+        entry(&page_folder.join("alpha.png"), Mode::Media, Category::Image, 1_710_460_800),
+        entry(&page_folder.join("Mike.gif"), Mode::Media, Category::Image, 1_710_460_800),
+        entry(&page_folder.join("beta.webp"), Mode::Media, Category::Image, 1_710_460_800),
+        entry(&page_folder.join("Echo.bmp"), Mode::Media, Category::Image, 1_710_460_800),
+    ];
     let mut index = Index::open(root.join("index.sqlite")).unwrap();
+    let mut media_batch = files[..3].to_vec();
+    media_batch.extend(page_entries.iter().cloned());
     index
         .reconcile(scanned(
             Mode::Media,
-            files[..3].to_vec(),
-            vec![folder_a.clone(), folder_b.clone()],
+            media_batch,
+            vec![folder_a.clone(), folder_b.clone(), page_folder.clone()],
         ))
         .unwrap();
     index
@@ -240,7 +282,7 @@ fn query_searches_filters_and_pages_stably_with_mode_isolation() {
 
     let mut drive = QueryFilter::new(Mode::Media);
     drive.drive = Some(drive_for(&files[0].full_path));
-    assert_eq!(index.query(drive).unwrap().total, 3);
+    assert_eq!(index.query(drive).unwrap().total, 8);
 
     let mut parent = QueryFilter::new(Mode::Media);
     parent.parent_folder = Some(folder_a.clone());
@@ -254,16 +296,27 @@ fn query_searches_filters_and_pages_stably_with_mode_isolation() {
     docs_only.category = Some(Category::Document);
     assert_eq!(index.query(docs_only).unwrap().total, 1);
 
-    let mut first_page = QueryFilter::new(Mode::Media);
-    first_page.limit = 2;
-    let first = index.query(first_page.clone()).unwrap();
-    assert_eq!(first.total, 3);
-    assert_eq!(first.entries.len(), 2);
-    first_page.offset = 2;
-    let second = index.query(first_page).unwrap();
-    assert_eq!(second.entries.len(), 1);
-    assert!(first.entries[0].full_path < first.entries[1].full_path);
-    assert_ne!(first.entries[1].full_path, second.entries[0].full_path);
+    let mut expected: Vec<PathBuf> = files[..3]
+        .iter()
+        .chain(page_entries.iter())
+        .map(|item| item.full_path.clone())
+        .collect();
+    expected.sort_by_key(|path| encode_path(path));
+
+    let mut paged = Vec::new();
+    let mut page_filter = QueryFilter::new(Mode::Media);
+    page_filter.limit = 2;
+    loop {
+        let page = index.query(page_filter.clone()).unwrap();
+        assert_eq!(page.total, expected.len() as u64);
+        if page.entries.is_empty() {
+            break;
+        }
+        assert!(page.entries.len() <= 2);
+        page_filter.offset += page.entries.len() as u64;
+        paged.extend(page.entries.into_iter().map(|item| item.full_path));
+    }
+    assert_eq!(paged, expected);
 }
 
 #[test]
@@ -336,7 +389,89 @@ fn reconciliation_replaces_only_exact_verified_directories_and_preserves_unverif
 }
 
 #[test]
-fn reconciliation_preserves_case_ambiguous_paths_and_removal_respects_siblings() {
+fn compare_paths_treats_ascii_case_variants_as_equal_and_non_ascii_as_ambiguous() {
+    let root = Path::new("C:/Users/Shiori/Photos");
+    assert_eq!(
+        compare_paths(Path::new("c:/users/shiori/PHOTOS"), root),
+        PathRelation::Equal
+    );
+    assert_eq!(
+        compare_paths(Path::new("C:/Users/Shiori/Photos/a.jpg"), Path::new("c:/USERS/shiori")),
+        PathRelation::Descendant
+    );
+    assert_eq!(
+        compare_paths(Path::new("C:/Users/Shiori/Photos2"), root),
+        PathRelation::Disjoint
+    );
+    assert_eq!(
+        compare_paths(Path::new("C:/Ünïcode"), Path::new("C:/ünïcode")),
+        PathRelation::Ambiguous
+    );
+}
+
+#[test]
+fn reconciliation_treats_ascii_case_variants_as_the_same_folder() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let indexed_folder = root.join("CaseFolder");
+    let differently_cased = root.join("casefolder");
+    let sibling = root.join("CaseFolder2");
+    let mut index = Index::open(root.join("index.sqlite")).unwrap();
+    index
+        .reconcile(scanned(
+            Mode::Media,
+            vec![
+                entry(&indexed_folder.join("keep.jpg"), Mode::Media, Category::Image, 1),
+                entry(&sibling.join("sibling.jpg"), Mode::Media, Category::Image, 1),
+            ],
+            vec![indexed_folder.clone(), sibling.clone()],
+        ))
+        .unwrap();
+
+    let report = index
+        .reconcile(scanned(Mode::Media, Vec::new(), vec![differently_cased]))
+        .unwrap();
+    assert_eq!(report.removed, 1);
+    assert_eq!(report.preserved_ambiguous, 0);
+    let remaining: Vec<_> = index
+        .query(QueryFilter::new(Mode::Media))
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|item| item.full_path)
+        .collect();
+    assert_eq!(remaining, vec![sibling.join("sibling.jpg")]);
+}
+
+#[test]
+fn reconciliation_preserves_non_ascii_case_variants() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let indexed_folder = root.join("Éclair");
+    let differently_cased = root.join("éclair");
+    let mut index = Index::open(root.join("index.sqlite")).unwrap();
+    index
+        .reconcile(scanned(
+            Mode::Media,
+            vec![entry(&indexed_folder.join("keep.jpg"), Mode::Media, Category::Image, 1)],
+            vec![indexed_folder.clone()],
+        ))
+        .unwrap();
+
+    let report = index
+        .reconcile(scanned(Mode::Media, Vec::new(), vec![differently_cased]))
+        .unwrap();
+    assert_eq!(report.preserved_ambiguous, 1);
+    assert_eq!(report.removed, 0);
+    assert_eq!(
+        index.query(QueryFilter::new(Mode::Media)).unwrap().total,
+        1,
+        "non-ASCII case ambiguity must never be treated as proof that the old path is absent"
+    );
+}
+
+#[test]
+fn removal_respects_case_variant_siblings() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let indexed_folder = root.join("CaseFolder");
@@ -353,18 +488,8 @@ fn reconciliation_preserves_case_ambiguous_paths_and_removal_respects_siblings()
         .reconcile(scanned(
             Mode::Media,
             vec![
-                entry(
-                    &indexed_folder.join("keep.jpg"),
-                    Mode::Media,
-                    Category::Image,
-                    1,
-                ),
-                entry(
-                    &sibling.join("sibling.jpg"),
-                    Mode::Media,
-                    Category::Image,
-                    1,
-                ),
+                entry(&indexed_folder.join("keep.jpg"), Mode::Media, Category::Image, 1),
+                entry(&sibling.join("sibling.jpg"), Mode::Media, Category::Image, 1),
             ],
             vec![indexed_folder.clone(), sibling.clone()],
         ))
@@ -378,20 +503,8 @@ fn reconciliation_preserves_case_ambiguous_paths_and_removal_respects_siblings()
         .unwrap();
 
     let report = index
-        .reconcile(scanned(
-            Mode::Media,
-            Vec::new(),
-            vec![differently_cased.clone()],
-        ))
+        .remove_missing_subtree(&differently_cased, root, drive_root(root))
         .unwrap();
-    assert_eq!(report.preserved_ambiguous, 1);
-    assert_eq!(
-        index.query(QueryFilter::new(Mode::Media)).unwrap().total,
-        2,
-        "case ambiguity must never be treated as proof that the old path is absent"
-    );
-
-    let report = index.remove_missing_subtree(&indexed_folder).unwrap();
     assert_eq!(report.removed, 2);
     let remaining: Vec<_> = index
         .query(QueryFilter::new(Mode::Media))
