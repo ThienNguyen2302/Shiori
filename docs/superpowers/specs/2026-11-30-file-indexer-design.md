@@ -65,6 +65,10 @@ directories and for files whose metadata could not be read; report warnings.
 An inaccessible or disconnected drive is not evidence that its files were
 deleted and its previous entries must be preserved. Database or scan failures
 are surfaced to the user rather than reported as success.
+An empty scan records completion only if at least one directory was verified;
+an entirely unverified scan retains the previous mode scan state. Paths with
+parent components are treated as ambiguous for reconciliation and subtree
+removal, preserving affected entries and reporting the ambiguity.
 
 ## Interface and actions
 

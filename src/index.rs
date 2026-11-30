@@ -1,0 +1,735 @@
+use std::collections::HashSet;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
+
+use crate::paths::{
+    compare_paths, decode_os_string, decode_path, encode_os_str, encode_path, is_absolute_path,
+    PathRelation,
+};
+use crate::scanner::{Category, Entry, Mode, ScanResult};
+
+const SCHEMA_VERSION: i64 = 1;
+const DEFAULT_PAGE_SIZE: u32 = 100;
+
+#[derive(Debug)]
+pub enum IndexError {
+    Sqlite(rusqlite::Error),
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    UnsupportedSchema(i64),
+    InvalidPathEncoding,
+    InvalidSettings(&'static str),
+    InvalidScanResult(&'static str),
+    InvalidMonth {
+        year: i32,
+        month: u32,
+    },
+    OffsetTooLarge,
+    ClockBeforeEpoch,
+    RelativeSubtree(PathBuf),
+}
+
+impl fmt::Display for IndexError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlite(source) => write!(formatter, "SQLite index operation failed: {source}"),
+            Self::Io { path, source } => write!(
+                formatter,
+                "Unable to prepare index directory '{}': {source}",
+                path.display()
+            ),
+            Self::UnsupportedSchema(version) => {
+                write!(formatter, "Unsupported index database schema version {version}.")
+            }
+            Self::InvalidPathEncoding => {
+                formatter.write_str("The database contains path data that cannot be decoded.")
+            }
+            Self::InvalidSettings(message) => {
+                write!(formatter, "The database contains invalid settings: {message}")
+            }
+            Self::InvalidScanResult(message) => {
+                write!(formatter, "The scan result is invalid: {message}")
+            }
+            Self::InvalidMonth { year, month } => {
+                write!(formatter, "Invalid modified month filter: {year}-{month}.")
+            }
+            Self::OffsetTooLarge => formatter.write_str("The query offset is too large."),
+            Self::ClockBeforeEpoch => {
+                formatter.write_str("The system clock is earlier than the Unix epoch.")
+            }
+            Self::RelativeSubtree(path) => write!(
+                formatter,
+                "A relative path cannot be used to remove an indexed subtree: '{}'.",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for IndexError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sqlite(source) => Some(source),
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for IndexError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct QueryFilter {
+    pub mode: Mode,
+    pub search: Option<String>,
+    pub category: Option<Category>,
+    pub drive: Option<PathBuf>,
+    pub parent_folder: Option<PathBuf>,
+    pub modified_month: Option<(i32, u32)>,
+    pub limit: u32,
+    pub offset: u64,
+}
+
+impl QueryFilter {
+    pub fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            search: None,
+            category: None,
+            drive: None,
+            parent_folder: None,
+            modified_month: None,
+            limit: DEFAULT_PAGE_SIZE,
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryPage {
+    pub entries: Vec<Entry>,
+    pub total: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScanState {
+    pub completed_at_utc_seconds: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RemovalReport {
+    pub removed: u64,
+    pub preserved_ambiguous: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReconcileReport {
+    pub removed: u64,
+    pub upserted: u64,
+    pub preserved_unverified: u64,
+    pub preserved_ambiguous: u64,
+}
+
+pub struct Index {
+    connection: Connection,
+}
+
+impl Index {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, IndexError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|source| IndexError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+
+        let connection = Connection::open(path)?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        initialize_schema(&connection)?;
+        Ok(Self { connection })
+    }
+
+    pub fn query(&self, filter: QueryFilter) -> Result<QueryPage, IndexError> {
+        if let Some((year, month)) = filter.modified_month {
+            if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+                return Err(IndexError::InvalidMonth { year, month });
+            }
+        }
+
+        let mut clauses = vec!["mode = ?".to_owned()];
+        let mut values = vec![Value::Text(mode_key(filter.mode).to_owned())];
+
+        if let Some(search) = filter.search.as_deref().filter(|text| !text.is_empty()) {
+            clauses.push(
+                "(instr(file_name_search, ?) > 0 OR instr(extension_search, ?) > 0 \
+                 OR instr(path_search, ?) > 0)"
+                    .to_owned(),
+            );
+            let search = search.to_lowercase();
+            values.push(Value::Text(search.clone()));
+            values.push(Value::Text(search.clone()));
+            values.push(Value::Text(search));
+        }
+
+        if let Some(category) = filter.category {
+            clauses.push("category = ?".to_owned());
+            values.push(Value::Text(category_key(category).to_owned()));
+        }
+
+        if let Some(drive) = filter.drive.as_deref() {
+            clauses.push("drive_path = ?".to_owned());
+            values.push(Value::Blob(encode_path(drive)));
+        }
+
+        if let Some(parent) = filter.parent_folder.as_deref() {
+            clauses.push("parent_path = ?".to_owned());
+            values.push(Value::Blob(encode_path(parent)));
+        }
+
+        if let Some((year, month)) = filter.modified_month {
+            clauses.push(
+                "strftime('%Y-%m', modified_timestamp, 'unixepoch', 'localtime') = ?"
+                    .to_owned(),
+            );
+            values.push(Value::Text(format!("{year:04}-{month:02}")));
+        }
+
+        let predicate = clauses.join(" AND ");
+        let count_sql = format!("SELECT COUNT(*) FROM entries WHERE {predicate}");
+        let total: i64 = self
+            .connection
+            .query_row(&count_sql, params_from_iter(values.iter()), |row| row.get(0))?;
+
+        let offset = i64::try_from(filter.offset).map_err(|_| IndexError::OffsetTooLarge)?;
+        let limit = i64::from(filter.limit);
+        let mut page_values = values;
+        page_values.push(Value::Integer(limit));
+        page_values.push(Value::Integer(offset));
+        let query_sql = format!(
+            "SELECT full_path, file_name, extension, parent_path, drive_path, size_bytes, \
+             modified_timestamp, category, mode FROM entries WHERE {predicate} \
+             ORDER BY path_key ASC LIMIT ? OFFSET ?"
+        );
+        let mut statement = self.connection.prepare(&query_sql)?;
+        let rows = statement.query_map(params_from_iter(page_values.iter()), entry_from_row)?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+
+        Ok(QueryPage {
+            entries,
+            total: total as u64,
+        })
+    }
+
+    pub fn reconcile(&mut self, result: ScanResult) -> Result<ReconcileReport, IndexError> {
+        if result.entries.iter().any(|entry| {
+            entry.mode != result.mode
+                || matches!(
+                    (entry.mode, entry.category),
+                    (Mode::Media, Category::Document)
+                        | (Mode::Docs, Category::Image | Category::Video)
+                )
+        }) {
+            return Err(IndexError::InvalidScanResult(
+                "an entry has a mode or category that does not match the scan",
+            ));
+        }
+        let transaction = self.connection.transaction()?;
+        let old_entries = load_mode_paths(&transaction, result.mode)?;
+        let mut report = ReconcileReport::default();
+
+        for (path_key, full_path, parent_path) in old_entries {
+            match protection_by_unverified(&full_path, &parent_path, &result.unverified_paths) {
+                UnverifiedProtection::Contained => {
+                    report.preserved_unverified += 1;
+                    continue;
+                }
+                UnverifiedProtection::Ambiguous => {
+                    report.preserved_ambiguous += 1;
+                    continue;
+                }
+                UnverifiedProtection::None => {}
+            }
+
+            let fully_verified = result.verified_directories.iter().any(|directory| {
+                compare_paths(&parent_path, directory) == PathRelation::Equal
+            });
+            if !fully_verified {
+                if result.verified_directories.iter().any(|directory| {
+                    compare_paths(&parent_path, directory) == PathRelation::Ambiguous
+                }) {
+                    report.preserved_ambiguous += 1;
+                }
+                continue;
+            }
+
+            transaction.execute(
+                "DELETE FROM entries WHERE mode = ?1 AND path_key = ?2",
+                params![mode_key(result.mode), path_key],
+            )?;
+            report.removed += 1;
+        }
+
+        for entry in &result.entries {
+            insert_entry(&transaction, entry)?;
+            report.upserted += 1;
+        }
+
+        if !result.verified_directories.is_empty() {
+            let completed_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| IndexError::ClockBeforeEpoch)?
+                .as_secs();
+            let completed_at =
+                i64::try_from(completed_at).map_err(|_| IndexError::ClockBeforeEpoch)?;
+            transaction.execute(
+                "INSERT INTO mode_scan_state (mode, completed_at_utc_seconds) VALUES (?1, ?2) \
+                 ON CONFLICT(mode) DO UPDATE SET completed_at_utc_seconds = excluded.completed_at_utc_seconds",
+                params![mode_key(result.mode), completed_at],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(report)
+    }
+
+    pub fn remove_missing_subtree(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<RemovalReport, IndexError> {
+        let root = path.as_ref();
+        if !is_absolute_path(root) {
+            return Err(IndexError::RelativeSubtree(root.to_path_buf()));
+        }
+
+        let transaction = self.connection.transaction()?;
+        let mut statement = transaction.prepare("SELECT mode, path_key, full_path FROM entries")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            let (mode, key, encoded_path) = row?;
+            let indexed_path = decode_path(&encoded_path)
+                .map_err(|_| IndexError::InvalidPathEncoding)?;
+            candidates.push((mode, key, indexed_path));
+        }
+        drop(statement);
+
+        let mut report = RemovalReport::default();
+        for (mode, key, indexed_path) in candidates {
+            match compare_paths(&indexed_path, root) {
+                PathRelation::Equal | PathRelation::Descendant => {
+                    transaction.execute(
+                        "DELETE FROM entries WHERE mode = ?1 AND path_key = ?2",
+                        params![mode, key],
+                    )?;
+                    report.removed += 1;
+                }
+                PathRelation::Ambiguous => report.preserved_ambiguous += 1,
+                PathRelation::Ancestor | PathRelation::Disjoint => {}
+            }
+        }
+        transaction.commit()?;
+        Ok(report)
+    }
+
+    pub fn consent_given(&self) -> Result<bool, IndexError> {
+        let value: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'consent_given'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match value.as_deref() {
+            None => Ok(false),
+            Some(bytes) if bytes.len() == 1 && bytes[0] == 0 => Ok(false),
+            Some(bytes) if bytes.len() == 1 && bytes[0] == 1 => Ok(true),
+            Some(_) => Err(IndexError::InvalidSettings(
+                "consent flag must be a single zero or one byte",
+            )),
+        }
+    }
+
+    pub fn set_consent_given(&mut self, consent_given: bool) -> Result<(), IndexError> {
+        self.connection.execute(
+            "INSERT INTO settings (key, value) VALUES ('consent_given', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![vec![u8::from(consent_given)]],
+        )?;
+        Ok(())
+    }
+
+    pub fn selected_drives(&self) -> Result<Vec<PathBuf>, IndexError> {
+        let value: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'selected_drives'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        value
+            .map(|bytes| decode_path_list(&bytes))
+            .transpose()
+            .map(|paths| paths.unwrap_or_default())
+    }
+
+    pub fn set_selected_drives(&mut self, drives: &[PathBuf]) -> Result<(), IndexError> {
+        let mut seen = HashSet::new();
+        let mut unique = Vec::new();
+        for drive in drives {
+            if seen.insert(encode_path(drive)) {
+                unique.push(drive);
+            }
+        }
+        let encoded = encode_path_list(&unique)?;
+        self.connection.execute(
+            "INSERT INTO settings (key, value) VALUES ('selected_drives', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![encoded],
+        )?;
+        Ok(())
+    }
+
+    pub fn scan_state(&self, mode: Mode) -> Result<Option<ScanState>, IndexError> {
+        let timestamp: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT completed_at_utc_seconds FROM mode_scan_state WHERE mode = ?1",
+                params![mode_key(mode)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(timestamp.map(|completed_at_utc_seconds| ScanState {
+            completed_at_utc_seconds,
+        }))
+    }
+}
+
+fn initialize_schema(connection: &Connection) -> Result<(), IndexError> {
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(IndexError::UnsupportedSchema(version));
+    }
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    connection.execute_batch(
+        "BEGIN IMMEDIATE;
+         CREATE TABLE entries (
+             mode TEXT NOT NULL CHECK (mode IN ('media', 'docs')),
+             path_key BLOB NOT NULL,
+             full_path BLOB NOT NULL,
+             path_search TEXT NOT NULL,
+             file_name BLOB NOT NULL,
+             file_name_search TEXT NOT NULL,
+             extension TEXT NOT NULL,
+             extension_search TEXT NOT NULL,
+             parent_path BLOB NOT NULL,
+             parent_search TEXT NOT NULL,
+             drive_path BLOB NOT NULL,
+             size_bytes INTEGER NOT NULL,
+             modified_timestamp INTEGER NOT NULL,
+             category TEXT NOT NULL CHECK (category IN ('image', 'video', 'document')),
+             PRIMARY KEY (mode, path_key)
+         ) WITHOUT ROWID;
+         CREATE INDEX entries_mode_name ON entries(mode, file_name_search);
+         CREATE INDEX entries_mode_extension ON entries(mode, extension_search);
+         CREATE INDEX entries_mode_category ON entries(mode, category);
+         CREATE INDEX entries_mode_parent ON entries(mode, parent_path);
+         CREATE INDEX entries_mode_drive ON entries(mode, drive_path);
+         CREATE INDEX entries_mode_modified ON entries(mode, modified_timestamp);
+         CREATE INDEX entries_path_order ON entries(path_key);
+         CREATE TABLE settings (
+             key TEXT PRIMARY KEY NOT NULL,
+             value BLOB NOT NULL
+         ) WITHOUT ROWID;
+         CREATE TABLE mode_scan_state (
+             mode TEXT PRIMARY KEY NOT NULL CHECK (mode IN ('media', 'docs')),
+             completed_at_utc_seconds INTEGER NOT NULL
+         ) WITHOUT ROWID;
+         PRAGMA user_version = 1;
+         COMMIT;",
+    )?;
+    Ok(())
+}
+
+fn insert_entry(transaction: &Transaction<'_>, entry: &Entry) -> Result<(), IndexError> {
+    let key = encode_path(&entry.full_path);
+    let path_search = entry.full_path.to_string_lossy().to_lowercase();
+    let file_name_search = entry.file_name.to_string_lossy().to_lowercase();
+    let extension_search = entry.extension.to_lowercase();
+    let parent_path = encode_path(&entry.parent_folder);
+    let parent_search = entry.parent_folder.to_string_lossy().to_lowercase();
+    let drive_path = encode_path(&entry.drive);
+
+    transaction.execute(
+        "INSERT INTO entries (
+             mode, path_key, full_path, path_search, file_name, file_name_search,
+             extension, extension_search, parent_path, parent_search, drive_path,
+             size_bytes, modified_timestamp, category
+         ) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(mode, path_key) DO UPDATE SET
+             full_path = excluded.full_path,
+             path_search = excluded.path_search,
+             file_name = excluded.file_name,
+             file_name_search = excluded.file_name_search,
+             extension = excluded.extension,
+             extension_search = excluded.extension_search,
+             parent_path = excluded.parent_path,
+             parent_search = excluded.parent_search,
+             drive_path = excluded.drive_path,
+             size_bytes = excluded.size_bytes,
+             modified_timestamp = excluded.modified_timestamp,
+             category = excluded.category",
+        params![
+            mode_key(entry.mode),
+            key,
+            path_search,
+            encode_os_str(&entry.file_name),
+            file_name_search,
+            entry.extension,
+            extension_search,
+            parent_path,
+            parent_search,
+            drive_path,
+            i64::try_from(entry.size_bytes).map_err(|_| {
+                IndexError::InvalidScanResult("file size exceeds SQLite's integer range")
+            })?,
+            entry.modified_timestamp,
+            category_key(entry.category),
+        ],
+    )?;
+    Ok(())
+}
+
+fn load_mode_paths(
+    transaction: &Transaction<'_>,
+    mode: Mode,
+) -> Result<Vec<(Vec<u8>, PathBuf, PathBuf)>, IndexError> {
+    let mut statement =
+        transaction.prepare("SELECT path_key, full_path, parent_path FROM entries WHERE mode = ?1")?;
+    let rows = statement.query_map(params![mode_key(mode)], |row| {
+        Ok((
+            row.get::<_, Vec<u8>>(0)?,
+            row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, Vec<u8>>(2)?,
+        ))
+    })?;
+    let mut entries = Vec::new();
+    for row in rows {
+        let (key, full_path, parent_path) = row?;
+        entries.push((
+            key,
+            decode_path(&full_path).map_err(|_| IndexError::InvalidPathEncoding)?,
+            decode_path(&parent_path).map_err(|_| IndexError::InvalidPathEncoding)?,
+        ));
+    }
+    Ok(entries)
+}
+
+enum UnverifiedProtection {
+    None,
+    Contained,
+    Ambiguous,
+}
+
+fn protection_by_unverified(
+    full_path: &Path,
+    parent: &Path,
+    unverified: &[PathBuf],
+) -> UnverifiedProtection {
+    let mut ambiguous = false;
+    for path in unverified {
+        match compare_paths(full_path, path) {
+            PathRelation::Equal | PathRelation::Descendant => {
+                return UnverifiedProtection::Contained
+            }
+            PathRelation::Ambiguous => ambiguous = true,
+            PathRelation::Ancestor | PathRelation::Disjoint => {}
+        }
+        if compare_paths(parent, path) == PathRelation::Ambiguous {
+            ambiguous = true;
+        }
+    }
+    if ambiguous {
+        UnverifiedProtection::Ambiguous
+    } else {
+        UnverifiedProtection::None
+    }
+}
+
+fn entry_from_row(row: &Row<'_>) -> rusqlite::Result<Entry> {
+    let full_path = decode_path_sql(row, 0)?;
+    let file_name = decode_os_string_sql(row, 1)?;
+    let extension: String = row.get(2)?;
+    let parent_folder = decode_path_sql(row, 3)?;
+    let drive = decode_path_sql(row, 4)?;
+    let size_bytes: i64 = row.get(5)?;
+    let category = parse_category(row, 7)?;
+    let mode = parse_mode(row, 8)?;
+    Ok(Entry {
+        full_path,
+        file_name,
+        extension,
+        parent_folder,
+        drive,
+        size_bytes: u64::try_from(size_bytes).map_err(|_| {
+            rusqlite::Error::FromSqlConversionFailure(
+                5,
+                rusqlite::types::Type::Integer,
+                Box::new(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "negative file size stored in index",
+                )),
+            )
+        })?,
+        modified_timestamp: row.get(6)?,
+        category,
+        mode,
+    })
+}
+
+fn decode_path_sql(row: &Row<'_>, index: usize) -> rusqlite::Result<PathBuf> {
+    let bytes: Vec<u8> = row.get(index)?;
+    decode_path(&bytes).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Blob,
+            Box::new(error),
+        )
+    })
+}
+
+fn decode_os_string_sql(row: &Row<'_>, index: usize) -> rusqlite::Result<std::ffi::OsString> {
+    let bytes: Vec<u8> = row.get(index)?;
+    decode_os_string(&bytes).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Blob,
+            Box::new(error),
+        )
+    })
+}
+
+fn parse_category(row: &Row<'_>, index: usize) -> rusqlite::Result<Category> {
+    match row.get::<_, String>(index)?.as_str() {
+        "image" => Ok(Category::Image),
+        "video" => Ok(Category::Video),
+        "document" => Ok(Category::Document),
+        _ => Err(rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unknown category in index",
+            )),
+        )),
+    }
+}
+
+fn parse_mode(row: &Row<'_>, index: usize) -> rusqlite::Result<Mode> {
+    match row.get::<_, String>(index)?.as_str() {
+        "media" => Ok(Mode::Media),
+        "docs" => Ok(Mode::Docs),
+        _ => Err(rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unknown mode in index",
+            )),
+        )),
+    }
+}
+
+fn encode_path_list(paths: &[&PathBuf]) -> Result<Vec<u8>, IndexError> {
+    let count = u32::try_from(paths.len())
+        .map_err(|_| IndexError::InvalidSettings("too many selected drives"))?;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&count.to_le_bytes());
+    for path in paths {
+        let encoded = encode_path(path);
+        let length = u32::try_from(encoded.len())
+            .map_err(|_| IndexError::InvalidSettings("selected drive path is too long"))?;
+        bytes.extend_from_slice(&length.to_le_bytes());
+        bytes.extend_from_slice(&encoded);
+    }
+    Ok(bytes)
+}
+
+fn decode_path_list(bytes: &[u8]) -> Result<Vec<PathBuf>, IndexError> {
+    if bytes.len() < 4 {
+        return Err(IndexError::InvalidSettings(
+            "selected drive list is truncated",
+        ));
+    }
+    let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    if count > (bytes.len() - 4) / 5 {
+        return Err(IndexError::InvalidSettings(
+            "selected drive count exceeds the stored path data",
+        ));
+    }
+    let mut offset = 4;
+    let mut paths = Vec::with_capacity(count);
+    for _ in 0..count {
+        let length_bytes = bytes
+            .get(offset..offset + 4)
+            .ok_or(IndexError::InvalidSettings(
+                "selected drive path length is truncated",
+            ))?;
+        let length = u32::from_le_bytes(length_bytes.try_into().unwrap()) as usize;
+        offset += 4;
+        let encoded = bytes
+            .get(offset..offset + length)
+            .ok_or(IndexError::InvalidSettings(
+                "selected drive path is truncated",
+            ))?;
+        offset += length;
+        paths.push(
+            decode_path(encoded).map_err(|_| IndexError::InvalidPathEncoding)?,
+        );
+    }
+    if offset != bytes.len() {
+        return Err(IndexError::InvalidSettings(
+            "selected drive list contains trailing data",
+        ));
+    }
+    Ok(paths)
+}
+
+fn mode_key(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Media => "media",
+        Mode::Docs => "docs",
+    }
+}
+
+fn category_key(category: Category) -> &'static str {
+    match category {
+        Category::Image => "image",
+        Category::Video => "video",
+        Category::Document => "document",
+    }
+}

@@ -1,0 +1,12 @@
+fn main() -> eframe::Result<()> {
+    let startup = match shiori::config::app_data_dir() {
+        Ok(path) => shiori::ui::StartupState::Ready(path),
+        Err(error) => shiori::ui::StartupState::Failed(error.to_string()),
+    };
+
+    eframe::run_native(
+        "Shiori",
+        eframe::NativeOptions::default(),
+        Box::new(move |_creation_context| Ok(Box::new(shiori::ui::App::new(startup)))),
+    )
+}
