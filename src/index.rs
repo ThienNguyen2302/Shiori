@@ -147,6 +147,11 @@ pub struct ReconcileReport {
     pub preserved_ambiguous: u64,
 }
 
+pub(crate) enum ReconcileOutcome {
+    Committed(ReconcileReport),
+    Cancelled,
+}
+
 pub struct Index {
     connection: Connection,
 }
@@ -241,13 +246,22 @@ impl Index {
     }
 
     pub fn reconcile(&mut self, result: ScanResult) -> Result<ReconcileReport, IndexError> {
-        self.reconcile_ref(&result)
+        match self.reconcile_ref(&result, || false)? {
+            ReconcileOutcome::Committed(report) => Ok(report),
+            ReconcileOutcome::Cancelled => {
+                unreachable!("non-cancellable reconciliation reported cancellation")
+            }
+        }
     }
 
-    pub(crate) fn reconcile_ref(
+    pub(crate) fn reconcile_ref<F>(
         &mut self,
         result: &ScanResult,
-    ) -> Result<ReconcileReport, IndexError> {
+        cancellation_requested: F,
+    ) -> Result<ReconcileOutcome, IndexError>
+    where
+        F: FnOnce() -> bool,
+    {
         if result.entries.iter().any(|entry| {
             entry.mode != result.mode
                 || matches!(
@@ -314,8 +328,12 @@ impl Index {
                 params![mode_key(result.mode), completed_at],
             )?;
         }
+        if cancellation_requested() {
+            transaction.rollback()?;
+            return Ok(ReconcileOutcome::Cancelled);
+        }
         transaction.commit()?;
-        Ok(report)
+        Ok(ReconcileOutcome::Committed(report))
     }
 
     /// `verified_drive` must be a drive root such as `C:\`. Nothing is deleted if the

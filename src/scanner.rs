@@ -5,13 +5,13 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jwalk::{Parallelism, WalkDir};
 
-use crate::index::Index;
+use crate::index::{Index, ReconcileOutcome};
 use crate::paths::{ascii_fold_key, drive_root, path_key};
 
 const EXCLUDED_DIRECTORIES: [&str; 8] = [
@@ -142,7 +142,15 @@ pub trait ScanBoundary: Send + Sync {
         true
     }
 
+    fn progress_interval_elapsed(&self, elapsed: Duration) -> bool {
+        elapsed >= PROGRESS_TIME_INTERVAL
+    }
+
+    fn scan_gate_waiting(&self) {}
+
     fn directory_visited(&self, _directory: &Path) {}
+
+    fn before_reconcile_commit(&self) {}
 }
 
 pub struct SystemBoundary;
@@ -165,7 +173,16 @@ pub fn spawn_scan(
     sender: Sender<ScanEvent>,
     cancel: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
-    spawn_scan_worker(request, sender, cancel, None)
+    spawn_scan_with_boundary(request, sender, cancel, Arc::new(SystemBoundary))
+}
+
+pub fn spawn_scan_with_boundary(
+    request: ScanRequest,
+    sender: Sender<ScanEvent>,
+    cancel: Arc<AtomicBool>,
+    boundary: Arc<dyn ScanBoundary>,
+) -> JoinHandle<()> {
+    spawn_scan_worker(request, sender, cancel, boundary, None)
 }
 
 pub fn spawn_scan_and_reconcile(
@@ -174,22 +191,38 @@ pub fn spawn_scan_and_reconcile(
     sender: Sender<ScanEvent>,
     cancel: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
-    spawn_scan_worker(request, sender, cancel, Some(database_path))
+    spawn_scan_and_reconcile_with_boundary(
+        request,
+        database_path,
+        sender,
+        cancel,
+        Arc::new(SystemBoundary),
+    )
+}
+
+pub fn spawn_scan_and_reconcile_with_boundary(
+    request: ScanRequest,
+    database_path: PathBuf,
+    sender: Sender<ScanEvent>,
+    cancel: Arc<AtomicBool>,
+    boundary: Arc<dyn ScanBoundary>,
+) -> JoinHandle<()> {
+    spawn_scan_worker(request, sender, cancel, boundary, Some(database_path))
 }
 
 fn spawn_scan_worker(
     request: ScanRequest,
     sender: Sender<ScanEvent>,
     cancel: Arc<AtomicBool>,
+    boundary: Arc<dyn ScanBoundary>,
     database_path: Option<PathBuf>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let _gate = SCAN_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let boundary: Arc<dyn ScanBoundary> = Arc::new(SystemBoundary);
+        let _gate = acquire_scan_gate(boundary.as_ref());
         let mut event = execute_scan(
             &request,
             Arc::clone(&cancel),
-            boundary,
+            Arc::clone(&boundary),
             &mut |count: u64, directory: &Path| {
                 let _ = sender.send(ScanEvent::Progress {
                     count,
@@ -198,16 +231,30 @@ fn spawn_scan_worker(
             },
         );
         if let Some(database_path) = database_path.as_deref() {
-            event = reconcile_finished_scan(event, database_path, &cancel);
+            event = reconcile_finished_scan(event, database_path, &cancel, boundary.as_ref());
         }
         let _ = sender.send(event);
     })
+}
+
+fn acquire_scan_gate(boundary: &dyn ScanBoundary) -> MutexGuard<'static, ()> {
+    match SCAN_GATE.try_lock() {
+        Ok(gate) => gate,
+        Err(TryLockError::WouldBlock) => {
+            boundary.scan_gate_waiting();
+            SCAN_GATE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+    }
 }
 
 fn reconcile_finished_scan(
     event: ScanEvent,
     database_path: &Path,
     cancel: &AtomicBool,
+    boundary: &dyn ScanBoundary,
 ) -> ScanEvent {
     let result = match event {
         ScanEvent::Finished(result) => result,
@@ -225,8 +272,12 @@ fn reconcile_finished_scan(
     if cancel.load(Ordering::SeqCst) {
         return ScanEvent::Cancelled;
     }
-    match index.reconcile_ref(&result) {
-        Ok(_) => ScanEvent::Finished(result),
+    match index.reconcile_ref(&result, || {
+        boundary.before_reconcile_commit();
+        cancel.load(Ordering::SeqCst)
+    }) {
+        Ok(ReconcileOutcome::Committed(_)) => ScanEvent::Finished(result),
+        Ok(ReconcileOutcome::Cancelled) => ScanEvent::Cancelled,
         Err(error) => ScanEvent::Failed(format!("scan database commit failed: {error}")),
     }
 }
@@ -454,7 +505,7 @@ pub fn execute_scan(
             last_directory = Some(current_directory.clone());
             if last_progress_count == 0
                 || count % PROGRESS_ENTRY_INTERVAL == 0
-                || last_progress.elapsed() >= PROGRESS_TIME_INTERVAL
+                || boundary.progress_interval_elapsed(last_progress.elapsed())
             {
                 progress(count, &current_directory);
                 last_progress = Instant::now();

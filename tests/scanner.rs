@@ -3,13 +3,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use shiori::index::{Index, QueryFilter};
 use shiori::paths::drive_root;
 use shiori::scanner::{
-    execute_scan, spawn_scan, spawn_scan_and_reconcile, Mode, ScanBoundary, ScanEvent,
-    ScanRequest, ScanResult, ScanScope,
+    execute_scan, spawn_scan, spawn_scan_and_reconcile, spawn_scan_and_reconcile_with_boundary,
+    spawn_scan_with_boundary, Mode, ScanBoundary, ScanEvent, ScanRequest, ScanResult, ScanScope,
 };
 
 const EXCLUDED_DIRECTORIES: [&str; 8] = [
@@ -40,7 +41,36 @@ struct TestBoundary {
     failing_files: Vec<PathBuf>,
     unavailable_drives: Vec<PathBuf>,
     cancel_on_visit: Option<Arc<AtomicBool>>,
+    cancel_at_commit: Option<Arc<AtomicBool>>,
+    commit_checkpoint: Option<mpsc::Sender<()>>,
     visited_directories: Option<Arc<Mutex<Vec<PathBuf>>>>,
+    progress_time_elapsed: Option<bool>,
+    gate_waiting: Option<mpsc::Sender<()>>,
+    block_visit: Option<Arc<VisitBarrier>>,
+}
+
+struct VisitBarrier {
+    directory: PathBuf,
+    entered: mpsc::Sender<()>,
+    released: Mutex<bool>,
+    release: Condvar,
+}
+
+impl VisitBarrier {
+    fn new(directory: PathBuf, entered: mpsc::Sender<()>) -> Self {
+        Self {
+            directory,
+            entered,
+            released: Mutex::new(false),
+            release: Condvar::new(),
+        }
+    }
+
+    fn release(&self) {
+        let mut released = self.released.lock().unwrap();
+        *released = true;
+        self.release.notify_all();
+    }
 }
 
 impl ScanBoundary for TestBoundary {
@@ -68,8 +98,37 @@ impl ScanBoundary for TestBoundary {
         if let Some(visited) = &self.visited_directories {
             visited.lock().unwrap().push(directory.to_path_buf());
         }
+        if let Some(barrier) = &self.block_visit {
+            if directory == barrier.directory {
+                let _ = barrier.entered.send(());
+                let mut released = barrier.released.lock().unwrap();
+                while !*released {
+                    released = barrier.release.wait(released).unwrap();
+                }
+            }
+        }
         if let Some(cancel) = &self.cancel_on_visit {
             cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn progress_interval_elapsed(&self, elapsed: Duration) -> bool {
+        self.progress_time_elapsed
+            .unwrap_or_else(|| elapsed >= Duration::from_millis(200))
+    }
+
+    fn scan_gate_waiting(&self) {
+        if let Some(waiting) = &self.gate_waiting {
+            let _ = waiting.send(());
+        }
+    }
+
+    fn before_reconcile_commit(&self) {
+        if let Some(cancel) = &self.cancel_at_commit {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some(checkpoint) = &self.commit_checkpoint {
+            let _ = checkpoint.send(());
         }
     }
 }
@@ -546,20 +605,32 @@ fn parent_components_make_a_scope_unverified_and_preserve_the_index() {
 fn progress_reports_count_and_current_directory_without_per_entry_flooding() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("scan");
-    touch(&root.join("a.jpg"));
+    fs::create_dir_all(&root).unwrap();
+    for index in 0..501 {
+        fs::write(root.join(format!("ignored-{index}.bin")), b"metadata only").unwrap();
+    }
     let mut progress = Vec::new();
+    let boundary = TestBoundary {
+        progress_time_elapsed: Some(false),
+        ..TestBoundary::default()
+    };
 
     let result = execute_scan(
         &media_request(vec![ScanScope::Recursive(root.clone())]),
         Arc::new(AtomicBool::new(false)),
-        Arc::new(TestBoundary::default()),
+        Arc::new(boundary),
         &mut |count: u64, directory: &Path| progress.push((count, directory.to_path_buf())),
     );
 
     assert!(matches!(result, ScanEvent::Finished(_)));
-    assert!(!progress.is_empty());
-    assert!(progress.len() <= 2);
-    assert_eq!(progress.last().unwrap().0, 2);
+    assert_eq!(
+        progress.iter().map(|(count, _)| *count).collect::<Vec<_>>(),
+        vec![1, 500, 502],
+        "a per-entry emitter would report every scanned item"
+    );
+    assert!(progress.len() < 10);
+    assert_eq!(progress.first().unwrap().0, 1);
+    assert_eq!(progress.last().unwrap().0, 502);
     assert!(progress.iter().all(|(_, directory)| directory == &root));
 }
 
@@ -616,6 +687,65 @@ fn spawned_scan_sends_failed_as_its_terminal_event() {
 }
 
 #[test]
+fn spawned_scans_wait_at_the_global_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let first_root = dir.path().join("first");
+    let second_root = dir.path().join("second");
+    touch(&first_root.join("first.jpg"));
+    touch(&second_root.join("second.jpg"));
+    let (entered_sender, entered_receiver) = mpsc::channel();
+    let barrier = Arc::new(VisitBarrier::new(first_root.clone(), entered_sender));
+    let first_boundary = TestBoundary {
+        block_visit: Some(Arc::clone(&barrier)),
+        ..TestBoundary::default()
+    };
+    let second_visits = Arc::new(Mutex::new(Vec::new()));
+    let (waiting_sender, waiting_receiver) = mpsc::channel();
+    let second_boundary = TestBoundary {
+        visited_directories: Some(Arc::clone(&second_visits)),
+        gate_waiting: Some(waiting_sender),
+        ..TestBoundary::default()
+    };
+    let (first_sender, first_receiver) = mpsc::channel();
+    let (second_sender, second_receiver) = mpsc::channel();
+
+    let first = spawn_scan_with_boundary(
+        media_request(vec![ScanScope::Recursive(first_root)]),
+        first_sender,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(first_boundary),
+    );
+    entered_receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let second = spawn_scan_with_boundary(
+        media_request(vec![ScanScope::Recursive(second_root.clone())]),
+        second_sender,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(second_boundary),
+    );
+    waiting_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(
+        second_visits.lock().unwrap().is_empty(),
+        "second worker entered traversal while the first worker held the scan gate"
+    );
+
+    barrier.release();
+    let first_events: Vec<ScanEvent> = first_receiver.iter().collect();
+    first.join().unwrap();
+    let second_events: Vec<ScanEvent> = second_receiver.iter().collect();
+    second.join().unwrap();
+
+    assert!(matches!(first_events.last(), Some(ScanEvent::Finished(_))));
+    assert!(matches!(second_events.last(), Some(ScanEvent::Finished(_))));
+    assert!(
+        second_visits.lock().unwrap().contains(&second_root),
+        "second worker did not resume after the first left the scan gate"
+    );
+}
+
+#[test]
 fn spawned_scan_reconciles_before_finished_is_sent() {
     let (dir, root) = build_fixture();
     let database = dir.path().join("index.sqlite");
@@ -633,6 +763,53 @@ fn spawned_scan_reconciles_before_finished_is_sent() {
     assert!(matches!(events.last(), Some(ScanEvent::Finished(_))));
     let index = Index::open(database).unwrap();
     assert_eq!(index_paths(&index, Mode::Media).len(), 3);
+}
+
+#[test]
+fn cancellation_at_reconcile_checkpoint_rolls_back_index_and_scan_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("scan");
+    let database = dir.path().join("index.sqlite");
+    touch(&root.join("old.jpg"));
+    let mut index = Index::open(&database).unwrap();
+    let mut initial = expect_finished(run(
+        &media_request(vec![ScanScope::Recursive(root.clone())]),
+        TestBoundary::default(),
+    ));
+    initial.verified_directories.clear();
+    index.reconcile(initial).unwrap();
+    assert_eq!(index.scan_state(Mode::Media).unwrap(), None);
+    assert_eq!(index_paths(&index, Mode::Media), vec![root.join("old.jpg")]);
+    drop(index);
+
+    fs::remove_file(root.join("old.jpg")).unwrap();
+    touch(&root.join("new.jpg"));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (checkpoint_sender, checkpoint_receiver) = mpsc::channel();
+    let boundary = TestBoundary {
+        cancel_at_commit: Some(Arc::clone(&cancel)),
+        commit_checkpoint: Some(checkpoint_sender),
+        ..TestBoundary::default()
+    };
+    let (event_sender, event_receiver) = mpsc::channel();
+
+    let handle = spawn_scan_and_reconcile_with_boundary(
+        media_request(vec![ScanScope::Recursive(root.clone())]),
+        database.clone(),
+        event_sender,
+        cancel,
+        Arc::new(boundary),
+    );
+    checkpoint_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    let events: Vec<ScanEvent> = event_receiver.iter().collect();
+    handle.join().unwrap();
+
+    assert_eq!(events.last(), Some(&ScanEvent::Cancelled));
+    let index = Index::open(database).unwrap();
+    assert_eq!(index_paths(&index, Mode::Media), vec![root.join("old.jpg")]);
+    assert_eq!(index.scan_state(Mode::Media).unwrap(), None);
 }
 
 #[test]
