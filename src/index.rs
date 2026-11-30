@@ -239,6 +239,13 @@ impl Index {
     }
 
     pub fn reconcile(&mut self, result: ScanResult) -> Result<ReconcileReport, IndexError> {
+        self.reconcile_ref(&result)
+    }
+
+    pub(crate) fn reconcile_ref(
+        &mut self,
+        result: &ScanResult,
+    ) -> Result<ReconcileReport, IndexError> {
         if result.entries.iter().any(|entry| {
             entry.mode != result.mode
                 || matches!(
