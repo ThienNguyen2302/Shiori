@@ -5,7 +5,7 @@ use std::ffi::OsString;
 
 use rusqlite::Connection;
 use shiori::index::{Index, QueryFilter};
-use shiori::paths::{compare_paths, drive_root, encode_path, PathRelation};
+use shiori::paths::{compare_paths, drive_root, path_key, PathRelation};
 use shiori::scanner::{Category, Entry, Mode, ScanResult};
 
 fn drive_for(_path: &Path) -> PathBuf {
@@ -286,7 +286,11 @@ fn query_searches_filters_and_pages_stably_with_mode_isolation() {
 
     let mut parent = QueryFilter::new(Mode::Media);
     parent.parent_folder = Some(folder_a.clone());
-    assert_eq!(index.query(parent).unwrap().total, 2);
+    assert_eq!(index.query(parent).unwrap().total, 3);
+
+    let mut parent_other_case = QueryFilter::new(Mode::Media);
+    parent_other_case.parent_folder = Some(root.join("ARCHIVE"));
+    assert_eq!(index.query(parent_other_case).unwrap().total, 3);
 
     let mut month = QueryFilter::new(Mode::Media);
     month.modified_month = Some((2024, 1));
@@ -301,7 +305,7 @@ fn query_searches_filters_and_pages_stably_with_mode_isolation() {
         .chain(page_entries.iter())
         .map(|item| item.full_path.clone())
         .collect();
-    expected.sort_by_key(|path| encode_path(path));
+    expected.sort_by_key(|path| path_key(path));
 
     let mut paged = Vec::new();
     let mut page_filter = QueryFilter::new(Mode::Media);
@@ -317,6 +321,40 @@ fn query_searches_filters_and_pages_stably_with_mode_isolation() {
         paged.extend(page.entries.into_iter().map(|item| item.full_path));
     }
     assert_eq!(paged, expected);
+}
+
+#[test]
+fn ascii_case_variant_entries_deduplicate_to_one_row_with_last_display_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let upper = root.join("Archive").join("Photo.JPG");
+    let lower = root.join("archive").join("photo.jpg");
+    let mut index = Index::open(root.join("index.sqlite")).unwrap();
+    index
+        .reconcile(scanned(
+            Mode::Media,
+            vec![
+                entry(&upper, Mode::Media, Category::Image, 1),
+                entry(&lower, Mode::Media, Category::Image, 1),
+            ],
+            vec![root.join("archive")],
+        ))
+        .unwrap();
+
+    let page = index.query(QueryFilter::new(Mode::Media)).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.entries[0].full_path, lower);
+    assert_eq!(page.entries[0].parent_folder, root.join("archive"));
+
+    let mut parent = QueryFilter::new(Mode::Media);
+    parent.parent_folder = Some(root.join("ARCHIVE"));
+    assert_eq!(index.query(parent).unwrap().total, 1);
+
+    let report = index
+        .reconcile(scanned(Mode::Media, Vec::new(), vec![root.join("ARCHIVE")]))
+        .unwrap();
+    assert_eq!(report.removed, 1);
+    assert_eq!(index.query(QueryFilter::new(Mode::Media)).unwrap().total, 0);
 }
 
 #[test]

@@ -125,6 +125,57 @@ pub fn decode_path(bytes: &[u8]) -> Result<PathBuf, PathEncodingError> {
     decode_os_string(bytes).map(PathBuf::from)
 }
 
+fn fold_ascii_unit(unit: u16) -> u16 {
+    if (u16::from(b'A')..=u16::from(b'Z')).contains(&unit) {
+        unit + 32
+    } else {
+        unit
+    }
+}
+
+pub fn ascii_fold_key(path: &Path) -> Vec<u16> {
+    #[cfg(windows)]
+    let units: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().collect()
+    };
+    #[cfg(not(windows))]
+    let units: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+
+    units.into_iter().map(fold_ascii_unit).collect()
+}
+
+/// Identity key for deduplication and lookup. It uses the same tagged, lossless layout as
+/// `encode_path`, but ASCII letters are lowercased so ASCII case variants share one key.
+/// Non-ASCII code units and bytes are never changed. Use it only for identity and filters;
+/// display paths must still be stored and read with `encode_path`/`decode_path`.
+pub fn path_key(path: &Path) -> Vec<u8> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut bytes = vec![b'W'];
+        for unit in path.as_os_str().encode_wide() {
+            bytes.extend_from_slice(&fold_ascii_unit(unit).to_le_bytes());
+        }
+        bytes
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut bytes = vec![b'U'];
+        bytes.extend(path.as_os_str().as_bytes().iter().map(u8::to_ascii_lowercase));
+        bytes
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        let mut bytes = vec![b'T'];
+        bytes.extend_from_slice(path.to_string_lossy().to_ascii_lowercase().as_bytes());
+        bytes
+    }
+}
+
 pub fn drive_root(path: &Path) -> PathBuf {
     let mut root = PathBuf::new();
     for component in path.components() {

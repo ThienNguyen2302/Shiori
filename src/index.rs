@@ -9,7 +9,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Tra
 
 use crate::paths::{
     compare_paths, decode_os_string, decode_path, drive_root, encode_os_str, encode_path,
-    is_absolute_path, PathRelation,
+    is_absolute_path, path_key, PathRelation,
 };
 use crate::scanner::{Category, Entry, Mode, ScanResult};
 
@@ -194,12 +194,12 @@ impl Index {
 
         if let Some(drive) = filter.drive.as_deref() {
             clauses.push("drive_path = ?".to_owned());
-            values.push(Value::Blob(encode_path(drive)));
+            values.push(Value::Blob(path_key(drive)));
         }
 
         if let Some(parent) = filter.parent_folder.as_deref() {
             clauses.push("parent_path = ?".to_owned());
-            values.push(Value::Blob(encode_path(parent)));
+            values.push(Value::Blob(path_key(parent)));
         }
 
         if let Some((year, month)) = filter.modified_month {
@@ -222,9 +222,8 @@ impl Index {
         page_values.push(Value::Integer(limit));
         page_values.push(Value::Integer(offset));
         let query_sql = format!(
-            "SELECT full_path, file_name, extension, parent_path, drive_path, size_bytes, \
-             modified_timestamp, category, mode FROM entries WHERE {predicate} \
-             ORDER BY path_key ASC LIMIT ? OFFSET ?"
+            "SELECT full_path, file_name, extension, size_bytes, modified_timestamp, category, mode \
+             FROM entries WHERE {predicate} ORDER BY path_key ASC LIMIT ? OFFSET ?"
         );
         let mut statement = self.connection.prepare(&query_sql)?;
         let rows = statement.query_map(params_from_iter(page_values.iter()), entry_from_row)?;
@@ -430,7 +429,7 @@ impl Index {
         let mut seen = HashSet::new();
         let mut unique = Vec::new();
         for drive in drives {
-            if seen.insert(encode_path(drive)) {
+            if seen.insert(path_key(drive)) {
                 unique.push(drive);
             }
         }
@@ -508,20 +507,21 @@ fn initialize_schema(connection: &Connection) -> Result<(), IndexError> {
 }
 
 fn insert_entry(transaction: &Transaction<'_>, entry: &Entry) -> Result<(), IndexError> {
-    let key = encode_path(&entry.full_path);
+    let key = path_key(&entry.full_path);
+    let full_path = encode_path(&entry.full_path);
     let path_search = entry.full_path.to_string_lossy().to_lowercase();
     let file_name_search = entry.file_name.to_string_lossy().to_lowercase();
     let extension_search = entry.extension.to_lowercase();
-    let parent_path = encode_path(&entry.parent_folder);
+    let parent_path = path_key(&entry.parent_folder);
     let parent_search = entry.parent_folder.to_string_lossy().to_lowercase();
-    let drive_path = encode_path(&entry.drive);
+    let drive_path = path_key(&entry.drive);
 
     transaction.execute(
         "INSERT INTO entries (
              mode, path_key, full_path, path_search, file_name, file_name_search,
              extension, extension_search, parent_path, parent_search, drive_path,
              size_bytes, modified_timestamp, category
-         ) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(mode, path_key) DO UPDATE SET
              full_path = excluded.full_path,
              path_search = excluded.path_search,
@@ -538,6 +538,7 @@ fn insert_entry(transaction: &Transaction<'_>, entry: &Entry) -> Result<(), Inde
         params![
             mode_key(entry.mode),
             key,
+            full_path,
             path_search,
             encode_os_str(&entry.file_name),
             file_name_search,
@@ -616,11 +617,13 @@ fn entry_from_row(row: &Row<'_>) -> rusqlite::Result<Entry> {
     let full_path = decode_path_sql(row, 0)?;
     let file_name = decode_os_string_sql(row, 1)?;
     let extension: String = row.get(2)?;
-    let parent_folder = decode_path_sql(row, 3)?;
-    let drive = decode_path_sql(row, 4)?;
-    let size_bytes: i64 = row.get(5)?;
-    let category = parse_category(row, 7)?;
-    let mode = parse_mode(row, 8)?;
+    // Parent and drive are derived from the stored display path so they keep original case;
+    // the parent_path/drive_path columns hold case-folded identity keys only.
+    let parent_folder = full_path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let drive = drive_root(&full_path);
+    let size_bytes: i64 = row.get(3)?;
+    let category = parse_category(row, 5)?;
+    let mode = parse_mode(row, 6)?;
     Ok(Entry {
         full_path,
         file_name,
@@ -629,7 +632,7 @@ fn entry_from_row(row: &Row<'_>) -> rusqlite::Result<Entry> {
         drive,
         size_bytes: u64::try_from(size_bytes).map_err(|_| {
             rusqlite::Error::FromSqlConversionFailure(
-                5,
+                3,
                 rusqlite::types::Type::Integer,
                 Box::new(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -637,7 +640,7 @@ fn entry_from_row(row: &Row<'_>) -> rusqlite::Result<Entry> {
                 )),
             )
         })?,
-        modified_timestamp: row.get(6)?,
+        modified_timestamp: row.get(4)?,
         category,
         mode,
     })
