@@ -152,6 +152,11 @@ pub(crate) enum ReconcileOutcome {
     Cancelled,
 }
 
+pub(crate) enum RemovalOutcome {
+    Committed(RemovalReport),
+    Cancelled,
+}
+
 pub struct Index {
     connection: Connection,
 }
@@ -344,6 +349,29 @@ impl Index {
         verified_parent: impl AsRef<Path>,
         verified_drive: impl AsRef<Path>,
     ) -> Result<RemovalReport, IndexError> {
+        match self.remove_missing_subtree_ref(
+            missing_path,
+            verified_parent,
+            verified_drive,
+            || false,
+        )? {
+            RemovalOutcome::Committed(report) => Ok(report),
+            RemovalOutcome::Cancelled => {
+                unreachable!("non-cancellable subtree removal reported cancellation")
+            }
+        }
+    }
+
+    pub(crate) fn remove_missing_subtree_ref<F>(
+        &mut self,
+        missing_path: impl AsRef<Path>,
+        verified_parent: impl AsRef<Path>,
+        verified_drive: impl AsRef<Path>,
+        mut cancellation_requested: F,
+    ) -> Result<RemovalOutcome, IndexError>
+    where
+        F: FnMut() -> bool,
+    {
         let missing_path = missing_path.as_ref();
         let verified_parent = verified_parent.as_ref();
         let verified_drive = verified_drive.as_ref();
@@ -362,27 +390,45 @@ impl Index {
                 "the missing path is not on the verified drive",
             ));
         }
+        if cancellation_requested() {
+            return Ok(RemovalOutcome::Cancelled);
+        }
 
         let transaction = self.connection.transaction()?;
         let mut statement = transaction.prepare("SELECT mode, path_key, full_path FROM entries")?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })?;
         let mut candidates = Vec::new();
-        for row in rows {
-            let (mode, key, encoded_path) = row?;
-            let indexed_path = decode_path(&encoded_path)
-                .map_err(|_| IndexError::InvalidPathEncoding)?;
-            candidates.push((mode, key, indexed_path));
+        let mut cancelled_while_loading = false;
+        {
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (mode, key, encoded_path) = row?;
+                let indexed_path =
+                    decode_path(&encoded_path).map_err(|_| IndexError::InvalidPathEncoding)?;
+                candidates.push((mode, key, indexed_path));
+                if cancellation_requested() {
+                    cancelled_while_loading = true;
+                    break;
+                }
+            }
         }
         drop(statement);
+        if cancelled_while_loading {
+            transaction.rollback()?;
+            return Ok(RemovalOutcome::Cancelled);
+        }
 
         let mut report = RemovalReport::default();
         for (mode, key, indexed_path) in candidates {
+            if cancellation_requested() {
+                transaction.rollback()?;
+                return Ok(RemovalOutcome::Cancelled);
+            }
             match compare_paths(&indexed_path, missing_path) {
                 PathRelation::Ancestor | PathRelation::Disjoint => continue,
                 PathRelation::Ambiguous => {
@@ -405,8 +451,12 @@ impl Index {
             )?;
             report.removed += 1;
         }
+        if cancellation_requested() {
+            transaction.rollback()?;
+            return Ok(RemovalOutcome::Cancelled);
+        }
         transaction.commit()?;
-        Ok(report)
+        Ok(RemovalOutcome::Committed(report))
     }
 
     pub fn consent_given(&self) -> Result<bool, IndexError> {

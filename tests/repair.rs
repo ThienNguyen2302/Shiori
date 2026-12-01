@@ -1,0 +1,733 @@
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+use shiori::index::{Index, QueryFilter};
+use shiori::paths::{drive_root, path_key};
+use shiori::repair::{
+    execute_repair, PathKind, RepairAction, RepairDependencies, RepairFileSystem,
+    RepairLauncher, RepairOutcome, RepairRequest, RepairScanner,
+};
+use shiori::scanner::{
+    Category, Entry, Mode, ScanEvent, ScanRequest, ScanResult, ScanScope,
+};
+
+#[derive(Clone, Copy)]
+enum MetadataResponse {
+    Kind(PathKind),
+    Error(io::ErrorKind),
+}
+
+#[derive(Default)]
+struct StubFileSystem {
+    responses: HashMap<Vec<u8>, MetadataResponse>,
+    calls: Mutex<Vec<PathBuf>>,
+    cancel_on_metadata: Option<(Vec<u8>, Arc<AtomicBool>)>,
+}
+
+impl StubFileSystem {
+    fn with(responses: Vec<(PathBuf, MetadataResponse)>) -> Self {
+        Self {
+            responses: responses
+                .into_iter()
+                .map(|(path, response)| (path_key(&path), response))
+                .collect(),
+            calls: Mutex::new(Vec::new()),
+            cancel_on_metadata: None,
+        }
+    }
+
+    fn cancel_when_metadata(mut self, path: &Path, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel_on_metadata = Some((path_key(path), cancel));
+        self
+    }
+
+    fn calls(&self) -> Vec<PathBuf> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl RepairFileSystem for StubFileSystem {
+    fn metadata(&self, path: &Path) -> io::Result<PathKind> {
+        self.calls.lock().unwrap().push(path.to_path_buf());
+        if let Some((cancel_path, cancel)) = &self.cancel_on_metadata {
+            if path_key(path).as_slice() == cancel_path.as_slice() {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        match self
+            .responses
+            .get(&path_key(path))
+            .copied()
+            .unwrap_or_else(|| panic!("unexpected metadata request for {}", path.display()))
+        {
+            MetadataResponse::Kind(kind) => Ok(kind),
+            MetadataResponse::Error(kind) => {
+                Err(io::Error::new(kind, "injected filesystem error"))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecordingLauncher {
+    calls: Mutex<Vec<PathBuf>>,
+    failure: Option<io::ErrorKind>,
+}
+
+impl RecordingLauncher {
+    fn failing(kind: io::ErrorKind) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            failure: Some(kind),
+        }
+    }
+
+    fn calls(&self) -> Vec<PathBuf> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl RepairLauncher for RecordingLauncher {
+    fn open(&self, path: &Path) -> io::Result<()> {
+        self.calls.lock().unwrap().push(path.to_path_buf());
+        match self.failure {
+            Some(kind) => Err(io::Error::new(kind, "injected launch failure")),
+            None => Ok(()),
+        }
+    }
+}
+
+struct RecordingScanner {
+    result: Mutex<Option<ScanEvent>>,
+    requests: Mutex<Vec<ScanRequest>>,
+}
+
+impl RecordingScanner {
+    fn returning(event: ScanEvent) -> Self {
+        Self {
+            result: Mutex::new(Some(event)),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn unused() -> Self {
+        Self {
+            result: Mutex::new(None),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<ScanRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl RepairScanner for RecordingScanner {
+    fn scan_direct(&self, request: ScanRequest, _cancel: Arc<AtomicBool>) -> ScanEvent {
+        self.requests.lock().unwrap().push(request);
+        self.result
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| ScanEvent::Failed("unexpected direct scan".to_owned()))
+    }
+}
+
+fn entry(path: &Path, mode: Mode, category: Category) -> Entry {
+    Entry {
+        full_path: path.to_path_buf(),
+        file_name: path.file_name().unwrap().to_os_string(),
+        extension: path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        parent_folder: path.parent().unwrap().to_path_buf(),
+        drive: drive_root(path),
+        size_bytes: 17,
+        modified_timestamp: 1_700_000_000,
+        category,
+        mode,
+    }
+}
+
+fn scan_result(mode: Mode, entries: Vec<Entry>, verified: Vec<PathBuf>) -> ScanResult {
+    ScanResult {
+        mode,
+        entries,
+        verified_directories: verified,
+        unverified_paths: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+fn seed(index: &mut Index, result: ScanResult) {
+    index.reconcile(result).unwrap();
+}
+
+fn indexed_paths(index: &Index, mode: Mode) -> Vec<PathBuf> {
+    let mut filter = QueryFilter::new(mode);
+    filter.limit = 1000;
+    let mut paths: Vec<_> = index
+        .query(filter)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.full_path)
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn dependencies(
+    filesystem: Arc<StubFileSystem>,
+    launcher: Arc<RecordingLauncher>,
+    scanner: Arc<RecordingScanner>,
+) -> RepairDependencies {
+    RepairDependencies::new(filesystem, launcher, scanner)
+}
+
+fn run_repair(
+    database: &Path,
+    request: RepairRequest,
+    dependencies: &RepairDependencies,
+) -> RepairOutcome {
+    execute_repair(
+        request,
+        database,
+        Arc::new(AtomicBool::new(false)),
+        dependencies,
+    )
+}
+
+#[test]
+fn existing_file_launches_the_indexed_lossless_path_exactly_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let original_parent = directory.path().join("Photos");
+    let original = original_parent.join("Original.JPG");
+    let requested = directory
+        .path()
+        .join("PHOTOS")
+        .join("original.jpg");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Media,
+            vec![entry(&original, Mode::Media, Category::Image)],
+            vec![original_parent],
+        ),
+    );
+    drop(index);
+
+    let filesystem = Arc::new(StubFileSystem::with(vec![(
+        original.clone(),
+        MetadataResponse::Kind(PathKind::File),
+    )]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let scanner = Arc::new(RecordingScanner::unused());
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_file(Mode::Media, requested),
+        &dependencies(
+            Arc::clone(&filesystem),
+            Arc::clone(&launcher),
+            Arc::clone(&scanner),
+        ),
+    );
+
+    assert_eq!(
+        outcome,
+        RepairOutcome::Launched {
+            action: RepairAction::OpenFile,
+            path: original.clone(),
+        }
+    );
+    assert_eq!(launcher.calls(), vec![original]);
+    assert!(scanner.requests().is_empty());
+}
+
+#[test]
+fn missing_file_with_existing_parent_refreshes_only_direct_active_mode_entries() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let parent = directory.path().join("Photos");
+    let stale = parent.join("gone.jpg");
+    let fresh = parent.join("fresh.jpg");
+    let nested = parent.join("nested").join("keep.png");
+    let document = parent.join("notes.txt");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Media,
+            vec![
+                entry(&stale, Mode::Media, Category::Image),
+                entry(&nested, Mode::Media, Category::Image),
+            ],
+            vec![parent.clone(), nested.parent().unwrap().to_path_buf()],
+        ),
+    );
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Docs,
+            vec![entry(&document, Mode::Docs, Category::Document)],
+            vec![parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let filesystem = Arc::new(StubFileSystem::with(vec![
+        (stale.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+        (parent.clone(), MetadataResponse::Kind(PathKind::Directory)),
+    ]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let scanner = Arc::new(RecordingScanner::returning(ScanEvent::Finished(
+        scan_result(
+            Mode::Media,
+            vec![entry(&fresh, Mode::Media, Category::Image)],
+            vec![parent.clone()],
+        ),
+    )));
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_file(Mode::Media, stale.clone()),
+        &dependencies(
+            Arc::clone(&filesystem),
+            Arc::clone(&launcher),
+            Arc::clone(&scanner),
+        ),
+    );
+
+    match outcome {
+        RepairOutcome::ParentRefreshed {
+            parent: refreshed,
+            ..
+        } => assert_eq!(refreshed, parent.clone()),
+        other => panic!("expected ParentRefreshed, got {other:?}"),
+    }
+    assert_eq!(
+        scanner.requests(),
+        vec![ScanRequest {
+            mode: Mode::Media,
+            scopes: vec![ScanScope::Direct(parent.clone())],
+        }]
+    );
+    assert!(launcher.calls().is_empty());
+    let index = Index::open(&database).unwrap();
+    assert_eq!(
+        indexed_paths(&index, Mode::Media),
+        sorted(vec![fresh, nested])
+    );
+    assert_eq!(
+        indexed_paths(&index, Mode::Docs),
+        vec![document]
+    );
+}
+
+#[test]
+fn verified_missing_parent_removes_its_subtree_in_both_modes_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let missing_parent = directory.path().join("Gone");
+    let selected = missing_parent.join("gone.jpg");
+    let nested = missing_parent.join("nested").join("keep.png");
+    let document = missing_parent.join("report.pdf");
+    let adjacent = directory.path().join("Gone-old");
+    let adjacent_file = adjacent.join("keep.jpg");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Media,
+            vec![
+                entry(&selected, Mode::Media, Category::Image),
+                entry(&nested, Mode::Media, Category::Image),
+                entry(&adjacent_file, Mode::Media, Category::Image),
+            ],
+            vec![
+                missing_parent.clone(),
+                nested.parent().unwrap().to_path_buf(),
+                adjacent,
+            ],
+        ),
+    );
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Docs,
+            vec![entry(&document, Mode::Docs, Category::Document)],
+            vec![missing_parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let drive = drive_root(&missing_parent);
+    let filesystem = Arc::new(StubFileSystem::with(vec![
+        (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+        (
+            missing_parent.clone(),
+            MetadataResponse::Error(io::ErrorKind::NotFound),
+        ),
+        (drive, MetadataResponse::Kind(PathKind::Directory)),
+    ]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let scanner = Arc::new(RecordingScanner::unused());
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_file(Mode::Media, selected),
+        &dependencies(
+            Arc::clone(&filesystem),
+            Arc::clone(&launcher),
+            Arc::clone(&scanner),
+        ),
+    );
+
+    match outcome {
+        RepairOutcome::SubtreeRemoved {
+            missing_folder,
+            report,
+        } => {
+            assert_eq!(missing_folder, missing_parent);
+            assert_eq!(report.removed, 3);
+        }
+        other => panic!("expected SubtreeRemoved, got {other:?}"),
+    }
+    assert!(launcher.calls().is_empty());
+    assert!(scanner.requests().is_empty());
+    let index = Index::open(&database).unwrap();
+    assert_eq!(
+        indexed_paths(&index, Mode::Media),
+        vec![adjacent_file]
+    );
+    assert!(indexed_paths(&index, Mode::Docs).is_empty());
+}
+
+#[test]
+fn inaccessible_parent_preserves_all_entries_and_returns_a_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let parent = directory.path().join("Protected");
+    let selected = parent.join("blocked.jpg");
+    let document = parent.join("keep.txt");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Media,
+            vec![entry(&selected, Mode::Media, Category::Image)],
+            vec![parent.clone()],
+        ),
+    );
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Docs,
+            vec![entry(&document, Mode::Docs, Category::Document)],
+            vec![parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let filesystem = Arc::new(StubFileSystem::with(vec![
+        (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+        (
+            parent.clone(),
+            MetadataResponse::Error(io::ErrorKind::PermissionDenied),
+        ),
+    ]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let scanner = Arc::new(RecordingScanner::unused());
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_file(Mode::Media, selected.clone()),
+        &dependencies(
+            Arc::clone(&filesystem),
+            Arc::clone(&launcher),
+            Arc::clone(&scanner),
+        ),
+    );
+
+    assert_failure_mentions(&outcome, "parent");
+    assert_eq!(
+        filesystem.calls(),
+        vec![selected.clone(), parent]
+    );
+    assert!(launcher.calls().is_empty());
+    assert!(scanner.requests().is_empty());
+    let index = Index::open(&database).unwrap();
+    assert_eq!(indexed_paths(&index, Mode::Media), vec![selected]);
+    assert_eq!(indexed_paths(&index, Mode::Docs), vec![document]);
+}
+
+#[test]
+fn disconnected_drive_preserves_all_entries_and_returns_a_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let missing_parent = directory.path().join("Offline");
+    let selected = missing_parent.join("missing.jpg");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Media,
+            vec![entry(&selected, Mode::Media, Category::Image)],
+            vec![missing_parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let drive = drive_root(&missing_parent);
+    let filesystem = Arc::new(StubFileSystem::with(vec![
+        (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+        (
+            missing_parent.clone(),
+            MetadataResponse::Error(io::ErrorKind::NotFound),
+        ),
+        (drive.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+    ]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let scanner = Arc::new(RecordingScanner::unused());
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_file(Mode::Media, selected.clone()),
+        &dependencies(
+            Arc::clone(&filesystem),
+            Arc::clone(&launcher),
+            Arc::clone(&scanner),
+        ),
+    );
+
+    assert_failure_mentions(&outcome, "drive");
+    assert_eq!(
+        filesystem.calls(),
+        vec![selected, missing_parent, drive]
+    );
+    assert!(launcher.calls().is_empty());
+    assert!(scanner.requests().is_empty());
+    let index = Index::open(&database).unwrap();
+    assert_eq!(indexed_paths(&index, Mode::Media), vec![selected]);
+}
+
+#[test]
+fn replaced_parent_link_or_reparse_point_is_not_treated_as_missing() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let parent = directory.path().join("Linked");
+    let selected = parent.join("keep.jpg");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Media,
+            vec![entry(&selected, Mode::Media, Category::Image)],
+            vec![parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let filesystem = Arc::new(StubFileSystem::with(vec![
+        (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+        (parent.clone(), MetadataResponse::Kind(PathKind::Other)),
+    ]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let scanner = Arc::new(RecordingScanner::unused());
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_file(Mode::Media, selected.clone()),
+        &dependencies(
+            Arc::clone(&filesystem),
+            Arc::clone(&launcher),
+            Arc::clone(&scanner),
+        ),
+    );
+
+    assert_failure_mentions(&outcome, "non-folder");
+    assert_eq!(filesystem.calls(), vec![selected.clone(), parent]);
+    assert!(launcher.calls().is_empty());
+    assert!(scanner.requests().is_empty());
+    let index = Index::open(&database).unwrap();
+    assert_eq!(indexed_paths(&index, Mode::Media), vec![selected]);
+}
+
+#[test]
+fn cancellation_observed_after_drive_verification_preserves_the_subtree() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let parent = directory.path().join("Gone");
+    let selected = parent.join("keep.jpg");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Media,
+            vec![entry(&selected, Mode::Media, Category::Image)],
+            vec![parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let drive = drive_root(&parent);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let filesystem = Arc::new(
+        StubFileSystem::with(vec![
+            (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+            (parent.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+            (drive, MetadataResponse::Kind(PathKind::Directory)),
+        ])
+        .cancel_when_metadata(&drive_root(&parent), Arc::clone(&cancel)),
+    );
+    let launcher = Arc::new(RecordingLauncher::default());
+    let scanner = Arc::new(RecordingScanner::unused());
+    let outcome = execute_repair(
+        RepairRequest::open_file(Mode::Media, selected.clone()),
+        &database,
+        cancel,
+        &dependencies(
+            Arc::clone(&filesystem),
+            Arc::clone(&launcher),
+            Arc::clone(&scanner),
+        ),
+    );
+
+    assert!(matches!(outcome, RepairOutcome::Cancelled { .. }));
+    assert!(launcher.calls().is_empty());
+    assert!(scanner.requests().is_empty());
+    let index = Index::open(&database).unwrap();
+    assert_eq!(indexed_paths(&index, Mode::Media), vec![selected]);
+}
+
+#[test]
+fn cancelled_action_preserves_a_missing_subtree_without_starting_repair() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let parent = directory.path().join("Gone");
+    let selected = parent.join("gone.jpg");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Media,
+            vec![entry(&selected, Mode::Media, Category::Image)],
+            vec![parent],
+        ),
+    );
+    drop(index);
+
+    let filesystem = Arc::new(StubFileSystem::default());
+    let launcher = Arc::new(RecordingLauncher::default());
+    let scanner = Arc::new(RecordingScanner::unused());
+    let outcome = execute_repair(
+        RepairRequest::open_file(Mode::Media, selected.clone()),
+        &database,
+        Arc::new(AtomicBool::new(true)),
+        &dependencies(
+            Arc::clone(&filesystem),
+            Arc::clone(&launcher),
+            Arc::clone(&scanner),
+        ),
+    );
+
+    assert!(matches!(outcome, RepairOutcome::Cancelled { .. }));
+    assert!(filesystem.calls().is_empty());
+    assert!(launcher.calls().is_empty());
+    assert!(scanner.requests().is_empty());
+    let index = Index::open(&database).unwrap();
+    assert_eq!(indexed_paths(&index, Mode::Media), vec![selected]);
+}
+
+#[test]
+fn containing_folder_uses_the_indexed_parent_and_reports_open_failures() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let parent = directory.path().join("Original Folder");
+    let indexed_file = parent.join("Report.PDF");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Docs,
+            vec![entry(&indexed_file, Mode::Docs, Category::Document)],
+            vec![parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let filesystem = Arc::new(StubFileSystem::with(vec![(
+        parent.clone(),
+        MetadataResponse::Kind(PathKind::Directory),
+    )]));
+    let launcher = Arc::new(RecordingLauncher::failing(io::ErrorKind::PermissionDenied));
+    let scanner = Arc::new(RecordingScanner::unused());
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_containing_folder(Mode::Docs, indexed_file),
+        &dependencies(
+            Arc::clone(&filesystem),
+            Arc::clone(&launcher),
+            Arc::clone(&scanner),
+        ),
+    );
+
+    assert_failure_mentions(&outcome, "launch");
+    assert_eq!(launcher.calls(), vec![parent]);
+    assert!(scanner.requests().is_empty());
+}
+
+#[test]
+fn missing_containing_folder_returns_a_clear_failure_without_launching() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let parent = directory.path().join("Removed");
+    let indexed_file = parent.join("photo.jpg");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Media,
+            vec![entry(&indexed_file, Mode::Media, Category::Image)],
+            vec![parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let filesystem = Arc::new(StubFileSystem::with(vec![(
+        parent.clone(),
+        MetadataResponse::Error(io::ErrorKind::NotFound),
+    )]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let scanner = Arc::new(RecordingScanner::unused());
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_containing_folder(Mode::Media, indexed_file),
+        &dependencies(
+            Arc::clone(&filesystem),
+            Arc::clone(&launcher),
+            Arc::clone(&scanner),
+        ),
+    );
+
+    assert_failure_mentions(&outcome, "containing folder");
+    assert!(launcher.calls().is_empty());
+    assert!(scanner.requests().is_empty());
+}
+
+fn sorted(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort();
+    paths
+}
+
+fn assert_failure_mentions(outcome: &RepairOutcome, expected: &str) {
+    match outcome {
+        RepairOutcome::Failed { message, .. } => assert!(
+            message.to_ascii_lowercase().contains(&expected.to_ascii_lowercase()),
+            "expected failure mentioning {expected:?}, got {message:?}"
+        ),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
