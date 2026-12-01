@@ -600,7 +600,8 @@ fn verify_missing_parent(
                 .to_owned(),
         )
     })?;
-    let verified_parent = loop {
+    let mut verified_parent = None;
+    loop {
         checkpoint_cancellation(cancel)?;
         if !matches!(
             compare_paths(ancestor, &drive),
@@ -614,7 +615,9 @@ fn verify_missing_parent(
         }
         match filesystem.metadata(ancestor) {
             Ok(PathKind::Directory) => {
-                break ancestor.to_path_buf();
+                if verified_parent.is_none() {
+                    verified_parent = Some(ancestor.to_path_buf());
+                }
             }
             Ok(PathKind::File) => {
                 return Err(MissingParentVerificationError::Failed(format!(
@@ -637,13 +640,13 @@ fn verify_missing_parent(
                         drive.display()
                     )));
                 }
-                ancestor = ancestor.parent().ok_or_else(|| {
-                    MissingParentVerificationError::Failed(
-                        "No accessible ancestor could verify the missing parent; the index was \
-                         preserved."
-                            .to_owned(),
-                    )
-                })?;
+                if verified_parent.is_some() {
+                    return Err(MissingParentVerificationError::Failed(format!(
+                        "A higher ancestor ('{}') disappeared or became unreachable after the \
+                         nearest existing directory was verified; the index was preserved.",
+                        ancestor.display()
+                    )));
+                }
             }
             Err(error) => {
                 return Err(MissingParentVerificationError::Failed(format!(
@@ -653,24 +656,33 @@ fn verify_missing_parent(
                 )));
             }
         }
-    };
 
-    checkpoint_cancellation(cancel)?;
-    match filesystem.metadata(&drive) {
-        Ok(PathKind::Directory) => {}
-        Ok(PathKind::File | PathKind::Other) => {
-            return Err(MissingParentVerificationError::Failed(
-                "The drive path could not be verified as a real directory; the index was \
+        if compare_paths(ancestor, &drive) == PathRelation::Equal {
+            break;
+        }
+        ancestor = ancestor.parent().ok_or_else(|| {
+            MissingParentVerificationError::Failed(
+                "The ancestor walk ended before reaching the verified drive; the index was \
                  preserved."
                     .to_owned(),
-            ));
-        }
-        Err(error) => {
-            return Err(MissingParentVerificationError::Failed(format!(
-                "The drive could not be verified after ancestor inspection; the index was \
-                 preserved: {error}"
-            )));
-        }
+            )
+        })?;
+    }
+
+    let verified_parent = verified_parent.ok_or_else(|| {
+        MissingParentVerificationError::Failed(
+            "No real directory ancestor could verify the missing parent; the index was \
+             preserved."
+                .to_owned(),
+        )
+    })?;
+
+    if compare_paths(missing_parent, &verified_parent) != PathRelation::Descendant {
+        return Err(MissingParentVerificationError::Failed(
+            "The verified ancestor is not an unambiguous strict parent of the missing path; \
+             the index was preserved."
+                .to_owned(),
+        ));
     }
 
     checkpoint_cancellation(cancel)?;
@@ -692,13 +704,6 @@ fn verify_missing_parent(
     }
     checkpoint_cancellation(cancel)?;
 
-    if compare_paths(missing_parent, &verified_parent) != PathRelation::Descendant {
-        return Err(MissingParentVerificationError::Failed(
-            "The verified ancestor is not an unambiguous strict parent of the missing path; \
-             the index was preserved."
-                .to_owned(),
-        ));
-    }
     Ok((verified_parent, drive))
 }
 
