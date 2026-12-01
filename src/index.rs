@@ -231,10 +231,13 @@ impl Index {
             values.push(Value::Text(format!("{year:04}-{month:02}")));
         }
 
+        let transaction = Transaction::new_unchecked(
+            &self.connection,
+            TransactionBehavior::Deferred,
+        )?;
         let predicate = clauses.join(" AND ");
         let count_sql = format!("SELECT COUNT(*) FROM entries WHERE {predicate}");
-        let total: i64 = self
-            .connection
+        let total: i64 = transaction
             .query_row(&count_sql, params_from_iter(values.iter()), |row| row.get(0))?;
 
         let offset = i64::try_from(filter.offset).map_err(|_| IndexError::OffsetTooLarge)?;
@@ -246,17 +249,21 @@ impl Index {
             "SELECT full_path, file_name, extension, size_bytes, modified_timestamp, category, mode \
              FROM entries WHERE {predicate} ORDER BY path_key ASC LIMIT ? OFFSET ?"
         );
-        let mut statement = self.connection.prepare(&query_sql)?;
-        let rows = statement.query_map(params_from_iter(page_values.iter()), entry_from_row)?;
         let mut entries = Vec::new();
-        for row in rows {
-            entries.push(row?);
+        {
+            let mut statement = transaction.prepare(&query_sql)?;
+            let rows =
+                statement.query_map(params_from_iter(page_values.iter()), entry_from_row)?;
+            for row in rows {
+                entries.push(row?);
+            }
         }
-
-        Ok(QueryPage {
+        let page = QueryPage {
             entries,
             total: total as u64,
-        })
+        };
+        transaction.commit()?;
+        Ok(page)
     }
 
     pub fn reconcile(&mut self, result: ScanResult) -> Result<ReconcileReport, IndexError> {
@@ -516,19 +523,33 @@ impl Index {
     }
 
     pub fn set_selected_drives(&mut self, drives: &[PathBuf]) -> Result<(), IndexError> {
-        let mut seen = HashSet::new();
-        let mut unique = Vec::new();
-        for drive in drives {
-            if seen.insert(path_key(drive)) {
-                unique.push(drive);
-            }
-        }
-        let encoded = encode_path_list(&unique)?;
+        let encoded = encode_selected_drives(drives)?;
         self.connection.execute(
             "INSERT INTO settings (key, value) VALUES ('selected_drives', ?1) \
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![encoded],
         )?;
+        Ok(())
+    }
+
+    pub fn set_consent_and_selected_drives(
+        &mut self,
+        consent_given: bool,
+        drives: &[PathBuf],
+    ) -> Result<(), IndexError> {
+        let encoded_drives = encode_selected_drives(drives)?;
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO settings (key, value) VALUES ('selected_drives', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![encoded_drives],
+        )?;
+        transaction.execute(
+            "INSERT INTO settings (key, value) VALUES ('consent_given', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![vec![u8::from(consent_given)]],
+        )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -545,6 +566,17 @@ impl Index {
             completed_at_utc_seconds,
         }))
     }
+}
+
+fn encode_selected_drives(drives: &[PathBuf]) -> Result<Vec<u8>, IndexError> {
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for drive in drives {
+        if seen.insert(path_key(drive)) {
+            unique.push(drive);
+        }
+    }
+    encode_path_list(&unique)
 }
 
 fn initialize_schema(connection: &mut Connection) -> Result<(), IndexError> {

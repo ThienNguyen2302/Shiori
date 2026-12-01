@@ -42,6 +42,34 @@ fn entry(path: &Path, mode: Mode, category: Category, timestamp: i64) -> Entry {
     }
 }
 
+#[test]
+fn setup_settings_commit_atomically_when_consent_write_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let selected_drive = drive_for(directory.path());
+    Index::open(&database).unwrap();
+
+    let connection = Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_setup_consent
+             BEFORE INSERT ON settings
+             WHEN NEW.key = 'consent_given'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected consent failure');
+             END;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let mut index = Index::open(&database).unwrap();
+    assert!(index
+        .set_consent_and_selected_drives(true, &[selected_drive])
+        .is_err());
+    assert!(!index.consent_given().unwrap());
+    assert!(index.selected_drives().unwrap().is_empty());
+}
+
 fn scanned(mode: Mode, entries: Vec<Entry>, verified: Vec<PathBuf>) -> ScanResult {
     ScanResult {
         mode,

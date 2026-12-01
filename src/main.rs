@@ -1,5 +1,5 @@
 fn main() -> eframe::Result<()> {
-    let startup = match shiori::config::app_data_dir() {
+    let startup = match shiori::config::database_path() {
         Ok(path) => shiori::ui::StartupState::Ready(path),
         Err(error) => shiori::ui::StartupState::Failed(error.to_string()),
     };
