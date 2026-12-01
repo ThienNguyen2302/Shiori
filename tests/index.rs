@@ -907,4 +907,3 @@ fn future_schema_version_is_rejected_without_migration() {
     let result = Index::open(&database);
     assert!(matches!(result, Err(IndexError::UnsupportedSchema(3))));
 }
-
