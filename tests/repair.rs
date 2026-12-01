@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use shiori::index::{Index, QueryFilter};
 use shiori::paths::{drive_root, path_key};
@@ -11,7 +13,8 @@ use shiori::repair::{
     RepairLauncher, RepairOutcome, RepairRequest, RepairScanner,
 };
 use shiori::scanner::{
-    Category, Entry, Mode, ScanEvent, ScanRequest, ScanResult, ScanScope,
+    spawn_scan_with_boundary, Category, Entry, Mode, ScanBoundary, ScanEvent, ScanRequest,
+    ScanResult, ScanScope,
 };
 
 #[derive(Clone, Copy)]
@@ -122,6 +125,71 @@ impl RecordingScanner {
 
     fn requests(&self) -> Vec<ScanRequest> {
         self.requests.lock().unwrap().clone()
+    }
+}
+
+struct ScannerBarrier {
+    entered: mpsc::Sender<()>,
+    released: Mutex<bool>,
+    release: Condvar,
+}
+
+impl ScannerBarrier {
+    fn new(entered: mpsc::Sender<()>) -> Self {
+        Self {
+            entered,
+            released: Mutex::new(false),
+            release: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let _ = self.entered.send(());
+        let mut released = self.released.lock().unwrap();
+        while !*released {
+            released = self.release.wait(released).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        let mut released = self.released.lock().unwrap();
+        *released = true;
+        self.release.notify_all();
+    }
+}
+
+struct BlockingScanner {
+    barrier: Arc<ScannerBarrier>,
+    result: Mutex<Option<ScanEvent>>,
+}
+
+impl BlockingScanner {
+    fn returning(barrier: Arc<ScannerBarrier>, event: ScanEvent) -> Self {
+        Self {
+            barrier,
+            result: Mutex::new(Some(event)),
+        }
+    }
+}
+
+impl RepairScanner for BlockingScanner {
+    fn scan_direct(&self, _request: ScanRequest, _cancel: Arc<AtomicBool>) -> ScanEvent {
+        self.barrier.wait();
+        self.result
+            .lock()
+            .unwrap()
+            .take()
+            .expect("blocking scanner invoked once")
+    }
+}
+
+struct GateObservedBoundary {
+    waiting: mpsc::Sender<()>,
+}
+
+impl ScanBoundary for GateObservedBoundary {
+    fn scan_gate_waiting(&self) {
+        let _ = self.waiting.send(());
     }
 }
 
@@ -331,6 +399,179 @@ fn missing_file_with_existing_parent_refreshes_only_direct_active_mode_entries()
 }
 
 #[test]
+fn out_of_scope_unverified_scan_result_preserves_the_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let parent = directory.path().join("Photos");
+    let stale = parent.join("gone.jpg");
+    let fresh = parent.join("fresh.jpg");
+    let outside = directory.path().join("Elsewhere").join("blocked.jpg");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Media,
+            vec![entry(&stale, Mode::Media, Category::Image)],
+            vec![parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let filesystem = Arc::new(StubFileSystem::with(vec![
+        (stale.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+        (parent.clone(), MetadataResponse::Kind(PathKind::Directory)),
+    ]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let mut invalid = scan_result(
+        Mode::Media,
+        vec![entry(&fresh, Mode::Media, Category::Image)],
+        vec![parent],
+    );
+    invalid.unverified_paths.push(outside);
+    let scanner = Arc::new(RecordingScanner::returning(ScanEvent::Finished(invalid)));
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_file(Mode::Media, stale.clone()),
+        &dependencies(
+            Arc::clone(&filesystem),
+            Arc::clone(&launcher),
+            Arc::clone(&scanner),
+        ),
+    );
+
+    assert_failure_mentions(&outcome, "unverified");
+    assert!(launcher.calls().is_empty());
+    let index = Index::open(&database).unwrap();
+    assert_eq!(indexed_paths(&index, Mode::Media), vec![stale]);
+}
+
+#[test]
+fn entry_overlapping_an_unverified_path_preserves_the_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let parent = directory.path().join("Photos");
+    let stale = parent.join("gone.jpg");
+    let uncertain = parent.join("uncertain.jpg");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Media,
+            vec![entry(&stale, Mode::Media, Category::Image)],
+            vec![parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let filesystem = Arc::new(StubFileSystem::with(vec![
+        (stale.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+        (parent.clone(), MetadataResponse::Kind(PathKind::Directory)),
+    ]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let mut invalid = scan_result(
+        Mode::Media,
+        vec![entry(&uncertain, Mode::Media, Category::Image)],
+        vec![parent],
+    );
+    invalid.unverified_paths.push(uncertain);
+    let scanner = Arc::new(RecordingScanner::returning(ScanEvent::Finished(invalid)));
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_file(Mode::Media, stale.clone()),
+        &dependencies(
+            Arc::clone(&filesystem),
+            Arc::clone(&launcher),
+            Arc::clone(&scanner),
+        ),
+    );
+
+    assert_failure_mentions(&outcome, "overlaps");
+    assert!(launcher.calls().is_empty());
+    let index = Index::open(&database).unwrap();
+    assert_eq!(indexed_paths(&index, Mode::Media), vec![stale]);
+}
+
+#[test]
+fn repair_holds_the_scan_gate_while_the_injected_scanner_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let parent = directory.path().join("Photos");
+    fs::create_dir_all(&parent).unwrap();
+    let stale = parent.join("gone.jpg");
+    let fresh = parent.join("fresh.jpg");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Media,
+            vec![entry(&stale, Mode::Media, Category::Image)],
+            vec![parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let filesystem = Arc::new(StubFileSystem::with(vec![
+        (stale.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+        (parent.clone(), MetadataResponse::Kind(PathKind::Directory)),
+    ]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let (entered_sender, entered_receiver) = mpsc::channel();
+    let barrier = Arc::new(ScannerBarrier::new(entered_sender));
+    let scanner = Arc::new(BlockingScanner::returning(
+        Arc::clone(&barrier),
+        ScanEvent::Finished(scan_result(
+            Mode::Media,
+            vec![entry(&fresh, Mode::Media, Category::Image)],
+            vec![parent.clone()],
+        )),
+    ));
+    let dependencies = RepairDependencies::new(filesystem, launcher, scanner);
+    let repair_database = database.clone();
+    let repair_parent = parent.clone();
+    let repair = std::thread::spawn(move || {
+        execute_repair(
+            RepairRequest::open_file(Mode::Media, stale),
+            repair_database,
+            Arc::new(AtomicBool::new(false)),
+            &dependencies,
+        )
+    });
+    entered_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("repair scanner was not entered");
+
+    let (waiting_sender, waiting_receiver) = mpsc::channel();
+    let (scan_sender, scan_receiver) = mpsc::channel();
+    let scan = spawn_scan_with_boundary(
+        ScanRequest {
+            mode: Mode::Media,
+            scopes: vec![ScanScope::Direct(repair_parent)],
+        },
+        scan_sender,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(GateObservedBoundary {
+            waiting: waiting_sender,
+        }),
+    );
+    let scan_waited = waiting_receiver.recv_timeout(Duration::from_secs(5));
+    barrier.release();
+
+    let repair_outcome = repair.join().unwrap();
+    let scan_events: Vec<_> = scan_receiver.iter().collect();
+    scan.join().unwrap();
+
+    assert!(
+        scan_waited.is_ok(),
+        "concurrent scan entered while repair held the scan gate"
+    );
+    assert!(matches!(
+        repair_outcome,
+        RepairOutcome::ParentRefreshed { .. }
+    ));
+    assert!(!scan_events.is_empty());
+}
+
+#[test]
 fn verified_missing_parent_removes_its_subtree_in_both_modes_only() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("index.sqlite");
@@ -368,13 +609,19 @@ fn verified_missing_parent_removes_its_subtree_in_both_modes_only() {
     drop(index);
 
     let drive = drive_root(&missing_parent);
+    let verified_parent = directory.path().to_path_buf();
     let filesystem = Arc::new(StubFileSystem::with(vec![
         (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
         (
             missing_parent.clone(),
             MetadataResponse::Error(io::ErrorKind::NotFound),
         ),
+        (verified_parent.clone(), MetadataResponse::Kind(PathKind::Directory)),
         (drive, MetadataResponse::Kind(PathKind::Directory)),
+        (
+            missing_parent.clone(),
+            MetadataResponse::Error(io::ErrorKind::NotFound),
+        ),
     ]));
     let launcher = Arc::new(RecordingLauncher::default());
     let scanner = Arc::new(RecordingScanner::unused());
@@ -483,12 +730,14 @@ fn disconnected_drive_preserves_all_entries_and_returns_a_failure() {
     drop(index);
 
     let drive = drive_root(&missing_parent);
+    let verified_parent = directory.path().to_path_buf();
     let filesystem = Arc::new(StubFileSystem::with(vec![
         (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
         (
             missing_parent.clone(),
             MetadataResponse::Error(io::ErrorKind::NotFound),
         ),
+        (verified_parent, MetadataResponse::Kind(PathKind::Directory)),
         (drive.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
     ]));
     let launcher = Arc::new(RecordingLauncher::default());
@@ -506,12 +755,68 @@ fn disconnected_drive_preserves_all_entries_and_returns_a_failure() {
     assert_failure_mentions(&outcome, "drive");
     assert_eq!(
         filesystem.calls(),
-        vec![selected, missing_parent, drive]
+        vec![selected, missing_parent, directory.path().to_path_buf(), drive]
     );
     assert!(launcher.calls().is_empty());
     assert!(scanner.requests().is_empty());
     let index = Index::open(&database).unwrap();
     assert_eq!(indexed_paths(&index, Mode::Media), vec![selected]);
+}
+
+#[test]
+fn intermediate_reparse_ancestor_preserves_the_missing_subtree() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let mount = directory.path().join("Redirected");
+    let missing_parent = mount.join("Gone");
+    let selected = missing_parent.join("keep.jpg");
+    let sibling = directory.path().join("Gone-old").join("keep.jpg");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Media,
+            vec![
+                entry(&selected, Mode::Media, Category::Image),
+                entry(&sibling, Mode::Media, Category::Image),
+            ],
+            vec![missing_parent.clone(), sibling.parent().unwrap().to_path_buf()],
+        ),
+    );
+    drop(index);
+
+    let filesystem = Arc::new(StubFileSystem::with(vec![
+        (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+        (
+            missing_parent.clone(),
+            MetadataResponse::Error(io::ErrorKind::NotFound),
+        ),
+        (mount.clone(), MetadataResponse::Kind(PathKind::Other)),
+    ]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let scanner = Arc::new(RecordingScanner::unused());
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_file(Mode::Media, selected.clone()),
+        &dependencies(
+            Arc::clone(&filesystem),
+            Arc::clone(&launcher),
+            Arc::clone(&scanner),
+        ),
+    );
+
+    assert_failure_mentions(&outcome, "ancestor");
+    assert_eq!(
+        filesystem.calls(),
+        vec![selected.clone(), missing_parent, mount]
+    );
+    assert!(launcher.calls().is_empty());
+    assert!(scanner.requests().is_empty());
+    let index = Index::open(&database).unwrap();
+    assert_eq!(
+        indexed_paths(&index, Mode::Media),
+        sorted(vec![selected, sibling])
+    );
 }
 
 #[test]
@@ -573,14 +878,16 @@ fn cancellation_observed_after_drive_verification_preserves_the_subtree() {
     drop(index);
 
     let drive = drive_root(&parent);
+    let verified_parent = directory.path().to_path_buf();
     let cancel = Arc::new(AtomicBool::new(false));
     let filesystem = Arc::new(
         StubFileSystem::with(vec![
             (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
             (parent.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
-            (drive, MetadataResponse::Kind(PathKind::Directory)),
+            (verified_parent, MetadataResponse::Kind(PathKind::Directory)),
+            (drive.clone(), MetadataResponse::Kind(PathKind::Directory)),
         ])
-        .cancel_when_metadata(&drive_root(&parent), Arc::clone(&cancel)),
+        .cancel_when_metadata(&drive, Arc::clone(&cancel)),
     );
     let launcher = Arc::new(RecordingLauncher::default());
     let scanner = Arc::new(RecordingScanner::unused());

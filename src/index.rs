@@ -157,6 +157,15 @@ pub(crate) enum RemovalOutcome {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RemovalCheckpoint {
+    BeforeTransaction,
+    WhileLoading,
+    BeforeDelete,
+    AfterDelete,
+    BeforeCommit,
+}
+
 pub struct Index {
     connection: Connection,
 }
@@ -353,7 +362,7 @@ impl Index {
             missing_path,
             verified_parent,
             verified_drive,
-            || false,
+            |_| false,
         )? {
             RemovalOutcome::Committed(report) => Ok(report),
             RemovalOutcome::Cancelled => {
@@ -370,7 +379,7 @@ impl Index {
         mut cancellation_requested: F,
     ) -> Result<RemovalOutcome, IndexError>
     where
-        F: FnMut() -> bool,
+        F: FnMut(RemovalCheckpoint) -> bool,
     {
         let missing_path = missing_path.as_ref();
         let verified_parent = verified_parent.as_ref();
@@ -390,7 +399,7 @@ impl Index {
                 "the missing path is not on the verified drive",
             ));
         }
-        if cancellation_requested() {
+        if cancellation_requested(RemovalCheckpoint::BeforeTransaction) {
             return Ok(RemovalOutcome::Cancelled);
         }
 
@@ -411,7 +420,7 @@ impl Index {
                 let indexed_path =
                     decode_path(&encoded_path).map_err(|_| IndexError::InvalidPathEncoding)?;
                 candidates.push((mode, key, indexed_path));
-                if cancellation_requested() {
+                if cancellation_requested(RemovalCheckpoint::WhileLoading) {
                     cancelled_while_loading = true;
                     break;
                 }
@@ -425,7 +434,7 @@ impl Index {
 
         let mut report = RemovalReport::default();
         for (mode, key, indexed_path) in candidates {
-            if cancellation_requested() {
+            if cancellation_requested(RemovalCheckpoint::BeforeDelete) {
                 transaction.rollback()?;
                 return Ok(RemovalOutcome::Cancelled);
             }
@@ -450,8 +459,12 @@ impl Index {
                 params![mode, key],
             )?;
             report.removed += 1;
+            if cancellation_requested(RemovalCheckpoint::AfterDelete) {
+                transaction.rollback()?;
+                return Ok(RemovalOutcome::Cancelled);
+            }
         }
-        if cancellation_requested() {
+        if cancellation_requested(RemovalCheckpoint::BeforeCommit) {
             transaction.rollback()?;
             return Ok(RemovalOutcome::Cancelled);
         }
@@ -874,5 +887,109 @@ fn category_key(category: Category) -> &'static str {
         Category::Image => "image",
         Category::Video => "video",
         Category::Document => "document",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn removal_test_entry(path: &Path, mode: Mode, category: Category) -> Entry {
+        Entry {
+            full_path: path.to_path_buf(),
+            file_name: path.file_name().unwrap().to_os_string(),
+            extension: path
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            parent_folder: path.parent().unwrap().to_path_buf(),
+            drive: drive_root(path),
+            size_bytes: 1,
+            modified_timestamp: 1_700_000_000,
+            category,
+            mode,
+        }
+    }
+
+    fn removal_test_scan(mode: Mode, entries: Vec<Entry>, directory: PathBuf) -> ScanResult {
+        ScanResult {
+            mode,
+            entries,
+            verified_directories: vec![directory],
+            unverified_paths: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cancellation_after_delete_rolls_back_subtree_and_scan_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("index.sqlite");
+        let missing_folder = directory.path().join("Gone");
+        let media_path = missing_folder.join("photo.jpg");
+        let docs_path = missing_folder.join("report.pdf");
+        let mut index = Index::open(&database).unwrap();
+        index
+            .reconcile(removal_test_scan(
+                Mode::Media,
+                vec![removal_test_entry(
+                    &media_path,
+                    Mode::Media,
+                    Category::Image,
+                )],
+                missing_folder.clone(),
+            ))
+            .unwrap();
+        index
+            .reconcile(removal_test_scan(
+                Mode::Docs,
+                vec![removal_test_entry(
+                    &docs_path,
+                    Mode::Docs,
+                    Category::Document,
+                )],
+                missing_folder.clone(),
+            ))
+            .unwrap();
+        let media_state = index.scan_state(Mode::Media).unwrap();
+        let docs_state = index.scan_state(Mode::Docs).unwrap();
+        drop(index);
+
+        let mut index = Index::open(&database).unwrap();
+        let outcome = index
+            .remove_missing_subtree_ref(
+                &missing_folder,
+                directory.path(),
+                drive_root(directory.path()),
+                |checkpoint| checkpoint == RemovalCheckpoint::AfterDelete,
+            )
+            .unwrap();
+        assert!(matches!(outcome, RemovalOutcome::Cancelled));
+        drop(index);
+
+        let index = Index::open(&database).unwrap();
+        assert_eq!(
+            index
+                .query(QueryFilter::new(Mode::Media))
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|entry| entry.full_path)
+                .collect::<Vec<_>>(),
+            vec![media_path]
+        );
+        assert_eq!(
+            index
+                .query(QueryFilter::new(Mode::Docs))
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|entry| entry.full_path)
+                .collect::<Vec<_>>(),
+            vec![docs_path]
+        );
+        assert_eq!(index.scan_state(Mode::Media).unwrap(), media_state);
+        assert_eq!(index.scan_state(Mode::Docs).unwrap(), docs_state);
     }
 }

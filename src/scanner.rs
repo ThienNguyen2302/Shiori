@@ -237,7 +237,7 @@ fn spawn_scan_worker(
     })
 }
 
-fn acquire_scan_gate(boundary: &dyn ScanBoundary) -> MutexGuard<'static, ()> {
+pub(crate) fn acquire_scan_gate(boundary: &dyn ScanBoundary) -> MutexGuard<'static, ()> {
     match SCAN_GATE.try_lock() {
         Ok(gate) => gate,
         Err(TryLockError::WouldBlock) => {

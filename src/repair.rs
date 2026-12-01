@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -12,7 +12,8 @@ use crate::index::{
 };
 use crate::paths::{compare_paths, drive_root, is_absolute_path, PathRelation};
 use crate::scanner::{
-    spawn_scan, Mode, ScanEvent, ScanRequest, ScanResult, ScanScope,
+    acquire_scan_gate, execute_scan, Mode, ScanEvent, ScanRequest, ScanResult, ScanScope,
+    SystemBoundary,
 };
 
 const LOOKUP_PAGE_SIZE: u32 = 256;
@@ -219,7 +220,8 @@ pub struct SystemRepairLauncher;
 
 impl RepairLauncher for SystemRepairLauncher {
     fn open(&self, path: &Path) -> io::Result<()> {
-        opener::open(path).map_err(|error| io::Error::other(error.to_string()))
+        opener::open(path)
+            .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))
     }
 }
 
@@ -227,21 +229,12 @@ pub struct SystemRepairScanner;
 
 impl RepairScanner for SystemRepairScanner {
     fn scan_direct(&self, request: ScanRequest, cancel: Arc<AtomicBool>) -> ScanEvent {
-        let (sender, receiver) = mpsc::channel();
-        let worker = spawn_scan(request, sender, cancel);
-        let event = loop {
-            match receiver.recv() {
-                Ok(ScanEvent::Progress { .. }) => {}
-                Ok(event) => break event,
-                Err(error) => {
-                    break ScanEvent::Failed(format!("direct repair scan ended early: {error}"));
-                }
-            }
-        };
-        match worker.join() {
-            Ok(()) => event,
-            Err(_) => ScanEvent::Failed("direct repair scan worker panicked".to_owned()),
-        }
+        execute_scan(
+            &request,
+            cancel,
+            Arc::new(SystemBoundary),
+            &mut |_: u64, _: &Path| {},
+        )
     }
 }
 
@@ -450,6 +443,13 @@ fn refresh_direct_parent(
     cancel: Arc<AtomicBool>,
     dependencies: &RepairDependencies,
 ) -> RepairOutcome {
+    let _gate = acquire_scan_gate(&SystemBoundary);
+    if cancel.load(Ordering::SeqCst) {
+        return RepairOutcome::Cancelled {
+            action: request.action,
+            path: request.path,
+        };
+    }
     let scan_request = ScanRequest {
         mode: request.mode,
         scopes: vec![ScanScope::Direct(parent.clone())],
@@ -520,70 +520,195 @@ fn remove_missing_parent(
     cancel: Arc<AtomicBool>,
     dependencies: &RepairDependencies,
 ) -> RepairOutcome {
+    let _gate = acquire_scan_gate(&SystemBoundary);
     if cancel.load(Ordering::SeqCst) {
         return RepairOutcome::Cancelled {
             action: request.action,
             path: request.path,
         };
     }
-    let drive = drive_root(&missing_parent);
-    if let Err(message) = validate_action_path(&drive) {
-        return failed(
-            &request,
-            missing_parent,
-            format!("The drive could not be verified: {message}"),
-        );
-    }
-    if compare_paths(&missing_parent, &drive) != PathRelation::Descendant {
-        return failed(
-            &request,
-            missing_parent,
-            "The missing parent is not safely below its drive; the index was preserved."
-                .to_owned(),
-        );
-    }
+    let (verified_parent, drive) = match verify_missing_parent(
+        &missing_parent,
+        dependencies.filesystem.as_ref(),
+        &cancel,
+    ) {
+        Ok(verified) => verified,
+        Err(MissingParentVerificationError::Cancelled) => {
+            return RepairOutcome::Cancelled {
+                action: request.action,
+                path: request.path,
+            };
+        }
+        Err(MissingParentVerificationError::Failed(message)) => {
+            return failed(&request, missing_parent, message);
+        }
+    };
 
-    match dependencies.filesystem.metadata(&drive) {
-        Ok(PathKind::Directory) if cancel.load(Ordering::SeqCst) => RepairOutcome::Cancelled {
+    match index.remove_missing_subtree_ref(
+        &missing_parent,
+        &verified_parent,
+        &drive,
+        |_| cancel.load(Ordering::SeqCst),
+    ) {
+        Ok(RemovalOutcome::Committed(report)) => RepairOutcome::SubtreeRemoved {
+            missing_folder: missing_parent,
+            report,
+        },
+        Ok(RemovalOutcome::Cancelled) => RepairOutcome::Cancelled {
             action: request.action,
             path: request.path,
         },
-        Ok(PathKind::Directory) => match index.remove_missing_subtree_ref(
-            &missing_parent,
-            &drive,
-            &drive,
-            || cancel.load(Ordering::SeqCst),
-        ) {
-            Ok(RemovalOutcome::Committed(report)) => RepairOutcome::SubtreeRemoved {
-                missing_folder: missing_parent,
-                report,
-            },
-            Ok(RemovalOutcome::Cancelled) => RepairOutcome::Cancelled {
-                action: request.action,
-                path: request.path,
-            },
-            Err(error) => failed(
-                &request,
-                missing_parent,
-                format!(
-                    "The verified missing-folder subtree could not be removed: {error}"
-                ),
-            ),
-        },
-        Ok(PathKind::File | PathKind::Other) => failed(
-            &request,
-            missing_parent,
-            "The drive path could not be verified as a folder; the index was preserved."
-                .to_owned(),
-        ),
         Err(error) => failed(
             &request,
             missing_parent,
-            format!(
-                "The drive could not be verified while repairing a missing parent; the index \
-                 was preserved: {error}"
-            ),
+            format!("The verified missing-folder subtree could not be removed: {error}"),
         ),
+    }
+}
+
+enum MissingParentVerificationError {
+    Cancelled,
+    Failed(String),
+}
+
+fn verify_missing_parent(
+    missing_parent: &Path,
+    filesystem: &dyn RepairFileSystem,
+    cancel: &AtomicBool,
+) -> Result<(PathBuf, PathBuf), MissingParentVerificationError> {
+    if let Err(message) = validate_action_path(missing_parent) {
+        return Err(MissingParentVerificationError::Failed(format!(
+            "The missing parent is unsafe for verified deletion: {message}"
+        )));
+    }
+    let drive = drive_root(missing_parent);
+    if let Err(message) = validate_action_path(&drive) {
+        return Err(MissingParentVerificationError::Failed(format!(
+            "The drive could not be verified: {message}"
+        )));
+    }
+    if compare_paths(missing_parent, &drive) != PathRelation::Descendant {
+        return Err(MissingParentVerificationError::Failed(
+            "The missing parent is not safely below its drive; the index was preserved."
+                .to_owned(),
+        ));
+    }
+
+    let mut ancestor = missing_parent.parent().ok_or_else(|| {
+        MissingParentVerificationError::Failed(
+            "The missing parent has no verifiable ancestor; the index was preserved."
+                .to_owned(),
+        )
+    })?;
+    let verified_parent = loop {
+        checkpoint_cancellation(cancel)?;
+        if !matches!(
+            compare_paths(ancestor, &drive),
+            PathRelation::Equal | PathRelation::Descendant
+        ) {
+            return Err(MissingParentVerificationError::Failed(
+                "A missing-parent ancestor is ambiguous or outside the drive; the index was \
+                 preserved."
+                    .to_owned(),
+            ));
+        }
+        match filesystem.metadata(ancestor) {
+            Ok(PathKind::Directory) => {
+                break ancestor.to_path_buf();
+            }
+            Ok(PathKind::File) => {
+                return Err(MissingParentVerificationError::Failed(format!(
+                    "A missing-parent ancestor is a file instead of a directory ('{}'); the \
+                     index was preserved.",
+                    ancestor.display()
+                )));
+            }
+            Ok(PathKind::Other) => {
+                return Err(MissingParentVerificationError::Failed(format!(
+                    "A missing-parent ancestor is a link, reparse point, or other unverifiable \
+                     item ('{}'); the index was preserved.",
+                    ancestor.display()
+                )));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if compare_paths(ancestor, &drive) == PathRelation::Equal {
+                    return Err(MissingParentVerificationError::Failed(format!(
+                        "The drive '{}' is missing or unreachable; the index was preserved.",
+                        drive.display()
+                    )));
+                }
+                ancestor = ancestor.parent().ok_or_else(|| {
+                    MissingParentVerificationError::Failed(
+                        "No accessible ancestor could verify the missing parent; the index was \
+                         preserved."
+                            .to_owned(),
+                    )
+                })?;
+            }
+            Err(error) => {
+                return Err(MissingParentVerificationError::Failed(format!(
+                    "A missing-parent ancestor ('{}') could not be inspected; the index was \
+                     preserved: {error}",
+                    ancestor.display()
+                )));
+            }
+        }
+    };
+
+    checkpoint_cancellation(cancel)?;
+    match filesystem.metadata(&drive) {
+        Ok(PathKind::Directory) => {}
+        Ok(PathKind::File | PathKind::Other) => {
+            return Err(MissingParentVerificationError::Failed(
+                "The drive path could not be verified as a real directory; the index was \
+                 preserved."
+                    .to_owned(),
+            ));
+        }
+        Err(error) => {
+            return Err(MissingParentVerificationError::Failed(format!(
+                "The drive could not be verified after ancestor inspection; the index was \
+                 preserved: {error}"
+            )));
+        }
+    }
+
+    checkpoint_cancellation(cancel)?;
+    match filesystem.metadata(missing_parent) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(PathKind::Directory | PathKind::File | PathKind::Other) => {
+            return Err(MissingParentVerificationError::Failed(
+                "The missing parent became present during verification; the index was \
+                 preserved."
+                    .to_owned(),
+            ));
+        }
+        Err(error) => {
+            return Err(MissingParentVerificationError::Failed(format!(
+                "The missing parent could not be rechecked before deletion; the index was \
+                 preserved: {error}"
+            )));
+        }
+    }
+    checkpoint_cancellation(cancel)?;
+
+    if compare_paths(missing_parent, &verified_parent) != PathRelation::Descendant {
+        return Err(MissingParentVerificationError::Failed(
+            "The verified ancestor is not an unambiguous strict parent of the missing path; \
+             the index was preserved."
+                .to_owned(),
+        ));
+    }
+    Ok((verified_parent, drive))
+}
+
+fn checkpoint_cancellation(
+    cancel: &AtomicBool,
+) -> Result<(), MissingParentVerificationError> {
+    if cancel.load(Ordering::SeqCst) {
+        Err(MissingParentVerificationError::Cancelled)
+    } else {
+        Ok(())
     }
 }
 
@@ -609,13 +734,15 @@ fn validate_direct_result(
     {
         return Err("the scan verified a location outside the direct parent scope".to_owned());
     }
-    if result.unverified_paths.iter().any(|path| {
-        matches!(
-            compare_paths(path, parent),
-            PathRelation::Equal | PathRelation::Ancestor | PathRelation::Ambiguous
-        )
-    }) {
-        return Err("the scan left the parent scope unverified or ambiguous".to_owned());
+    if result
+        .unverified_paths
+        .iter()
+        .any(|path| compare_paths(path, parent) != PathRelation::Descendant)
+    {
+        return Err(
+            "the scan returned an unverified path that is not strictly inside the direct parent"
+                .to_owned(),
+        );
     }
     for entry in &result.entries {
         if entry.mode != mode {
@@ -631,6 +758,16 @@ fn validate_direct_result(
             || compare_paths(&entry.parent_folder, parent) != PathRelation::Equal
         {
             return Err("the scan returned a non-direct or differently rooted entry".to_owned());
+        }
+        if result.unverified_paths.iter().any(|path| {
+            !matches!(
+                compare_paths(&entry.full_path, path),
+                PathRelation::Disjoint
+            )
+        }) {
+            return Err(
+                "the scan returned an entry that overlaps an unverified path".to_owned(),
+            );
         }
     }
     Ok(())
