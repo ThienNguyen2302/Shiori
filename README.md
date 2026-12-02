@@ -1,0 +1,93 @@
+# Shiori
+
+Shiori is a native Windows file indexer and quick launcher written in Rust.
+It locally indexes supported media and document metadata, provides indexed
+search and filters, and opens files or containing folders with the OS default
+applications.
+
+## Supported files
+
+- Media: `.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.bmp`, `.mp4`, `.mkv`,
+  `.avi`, `.mov`, `.webm`
+- Documents: `.pdf`, `.docx`, `.doc`, `.xlsx`, `.xls`, `.pptx`, `.txt`, `.md`
+
+Extension matching is case-insensitive.
+
+## Privacy and file handling
+
+Shiori uses only local metadata and a local SQLite database. It does not upload
+index data or files, and it never moves, modifies, copies, or deletes the
+indexed originals.
+
+The database and settings are stored in the current user's OS app-data
+directory. They are not stored beside the executable.
+
+## Requirements
+
+- Windows
+- Rust and Cargo
+
+## Build and run
+
+Debug build and run:
+
+```powershell
+cargo run
+```
+
+Optimized release build:
+
+```powershell
+cargo build --release
+.\target\release\shiori.exe
+```
+
+The release executable is built at `target\release\shiori.exe`.
+
+## Development checks
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+```
+
+Run a focused integration suite:
+
+```powershell
+cargo test --test index
+cargo test --test scanner
+cargo test --test repair
+cargo test --test classification
+```
+
+Run one test by name:
+
+```powershell
+cargo test classify_extension
+```
+
+## Using Shiori
+
+On first launch, Shiori asks for local-only indexing consent and selected drive
+roots. Switching to an unscanned mode does not start a scan automatically.
+
+Available actions include:
+
+- Full rescan of the active mode
+- Recursive rescan of a selected folder
+- Search and category, drive, parent-folder, and modified-month filters
+- Open a file with the OS default application
+- Open the file's containing folder
+
+## Scan and repair behavior
+
+Scans run in the background and can be cancelled. Cancelled or failed work does
+not replace the live index. Entries under inaccessible, disconnected, skipped,
+or otherwise unverified locations are preserved.
+
+Before opening an indexed file, Shiori verifies the file's path. If the file is
+missing, it refreshes the existing parent directory directly. If the parent
+itself is missing and verified, it removes matching entries safely. Ambiguous,
+permission-denied, or disconnected paths leave the existing index intact.
