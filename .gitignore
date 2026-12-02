@@ -1,0 +1,10 @@
+# Rust build output
+./target/
+
+# Local editor and OS state
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
