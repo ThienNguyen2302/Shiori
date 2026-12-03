@@ -220,8 +220,7 @@ pub struct SystemRepairLauncher;
 
 impl RepairLauncher for SystemRepairLauncher {
     fn open(&self, path: &Path) -> io::Result<()> {
-        opener::open(path)
-            .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))
+        opener::open(path).map_err(|error| io::Error::other(error.to_string()))
     }
 }
 
@@ -263,9 +262,7 @@ pub fn execute_repair(
         RepairAction::OpenFile => {
             open_file_or_repair(request, &mut index, entry, cancel, dependencies)
         }
-        RepairAction::OpenContainingFolder => {
-            open_containing_folder(request, entry, dependencies)
-        }
+        RepairAction::OpenContainingFolder => open_containing_folder(request, entry, dependencies),
     }
 }
 
@@ -338,11 +335,7 @@ fn open_file_or_repair(
     dependencies: &RepairDependencies,
 ) -> RepairOutcome {
     match dependencies.filesystem.metadata(&entry.full_path) {
-        Ok(PathKind::File) => launch(
-            &request,
-            entry.full_path,
-            dependencies.launcher.as_ref(),
-        ),
+        Ok(PathKind::File) => launch(&request, entry.full_path, dependencies.launcher.as_ref()),
         Ok(PathKind::Directory | PathKind::Other) => failed(
             &request,
             entry.full_path,
@@ -355,9 +348,7 @@ fn open_file_or_repair(
         Err(error) => failed(
             &request,
             entry.full_path,
-            format!(
-                "The indexed file could not be inspected; the index was preserved: {error}"
-            ),
+            format!("The indexed file could not be inspected; the index was preserved: {error}"),
         ),
     }
 }
@@ -527,29 +518,23 @@ fn remove_missing_parent(
             path: request.path,
         };
     }
-    let (verified_parent, drive) = match verify_missing_parent(
-        &missing_parent,
-        dependencies.filesystem.as_ref(),
-        &cancel,
-    ) {
-        Ok(verified) => verified,
-        Err(MissingParentVerificationError::Cancelled) => {
-            return RepairOutcome::Cancelled {
-                action: request.action,
-                path: request.path,
-            };
-        }
-        Err(MissingParentVerificationError::Failed(message)) => {
-            return failed(&request, missing_parent, message);
-        }
-    };
+    let (verified_parent, drive) =
+        match verify_missing_parent(&missing_parent, dependencies.filesystem.as_ref(), &cancel) {
+            Ok(verified) => verified,
+            Err(MissingParentVerificationError::Cancelled) => {
+                return RepairOutcome::Cancelled {
+                    action: request.action,
+                    path: request.path,
+                };
+            }
+            Err(MissingParentVerificationError::Failed(message)) => {
+                return failed(&request, missing_parent, message);
+            }
+        };
 
-    match index.remove_missing_subtree_ref(
-        &missing_parent,
-        &verified_parent,
-        &drive,
-        |_| cancel.load(Ordering::SeqCst),
-    ) {
+    match index.remove_missing_subtree_ref(&missing_parent, &verified_parent, &drive, |_| {
+        cancel.load(Ordering::SeqCst)
+    }) {
         Ok(RemovalOutcome::Committed(report)) => RepairOutcome::SubtreeRemoved {
             missing_folder: missing_parent,
             report,
@@ -589,15 +574,13 @@ fn verify_missing_parent(
     }
     if compare_paths(missing_parent, &drive) != PathRelation::Descendant {
         return Err(MissingParentVerificationError::Failed(
-            "The missing parent is not safely below its drive; the index was preserved."
-                .to_owned(),
+            "The missing parent is not safely below its drive; the index was preserved.".to_owned(),
         ));
     }
 
     let mut ancestor = missing_parent.parent().ok_or_else(|| {
         MissingParentVerificationError::Failed(
-            "The missing parent has no verifiable ancestor; the index was preserved."
-                .to_owned(),
+            "The missing parent has no verifiable ancestor; the index was preserved.".to_owned(),
         )
     })?;
     let mut verified_parent = None;
@@ -707,9 +690,7 @@ fn verify_missing_parent(
     Ok((verified_parent, drive))
 }
 
-fn checkpoint_cancellation(
-    cancel: &AtomicBool,
-) -> Result<(), MissingParentVerificationError> {
+fn checkpoint_cancellation(cancel: &AtomicBool) -> Result<(), MissingParentVerificationError> {
     if cancel.load(Ordering::SeqCst) {
         Err(MissingParentVerificationError::Cancelled)
     } else {
@@ -717,11 +698,7 @@ fn checkpoint_cancellation(
     }
 }
 
-fn validate_direct_result(
-    result: &ScanResult,
-    mode: Mode,
-    parent: &Path,
-) -> Result<(), String> {
+fn validate_direct_result(result: &ScanResult, mode: Mode, parent: &Path) -> Result<(), String> {
     if result.mode != mode {
         return Err("the scan returned the wrong mode".to_owned());
     }
@@ -770,9 +747,7 @@ fn validate_direct_result(
                 PathRelation::Disjoint
             )
         }) {
-            return Err(
-                "the scan returned an entry that overlaps an unverified path".to_owned(),
-            );
+            return Err("the scan returned an entry that overlaps an unverified path".to_owned());
         }
     }
     Ok(())
@@ -791,29 +766,17 @@ fn validate_action_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn launch(
-    request: &RepairRequest,
-    path: PathBuf,
-    launcher: &dyn RepairLauncher,
-) -> RepairOutcome {
+fn launch(request: &RepairRequest, path: PathBuf, launcher: &dyn RepairLauncher) -> RepairOutcome {
     match launcher.open(&path) {
         Ok(()) => RepairOutcome::Launched {
             action: request.action,
             path,
         },
-        Err(error) => failed(
-            request,
-            path,
-            format!("The launch failed: {error}"),
-        ),
+        Err(error) => failed(request, path, format!("The launch failed: {error}")),
     }
 }
 
-fn failed(
-    request: &RepairRequest,
-    path: PathBuf,
-    message: String,
-) -> RepairOutcome {
+fn failed(request: &RepairRequest, path: PathBuf, message: String) -> RepairOutcome {
     RepairOutcome::Failed {
         action: request.action,
         path,
