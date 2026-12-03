@@ -5,11 +5,11 @@ use std::ffi::OsString;
 
 use rusqlite::{params, Connection};
 use shiori::index::{Index, IndexError, QueryFilter};
+#[cfg(windows)]
+use shiori::paths::ascii_fold_key;
 use shiori::paths::{
     compare_paths, drive_root, encode_os_str, encode_path, path_key, PathRelation,
 };
-#[cfg(windows)]
-use shiori::paths::ascii_fold_key;
 use shiori::scanner::{Category, Entry, Mode, ScanResult};
 
 fn drive_for(_path: &Path) -> PathBuf {
@@ -104,13 +104,10 @@ fn persists_entries_settings_and_distinguishes_empty_scan_from_unscanned() {
             ))
             .unwrap();
         assert!(index.scan_state(Mode::Docs).unwrap().is_none());
-        assert_eq!(
-            index.query(QueryFilter::new(Mode::Docs)).unwrap().total,
-            0
-        );
+        assert_eq!(index.query(QueryFilter::new(Mode::Docs)).unwrap().total, 0);
         index.set_consent_given(true).unwrap();
         index
-            .set_selected_drives(&[selected_drive.clone()])
+            .set_selected_drives(std::slice::from_ref(&selected_drive))
             .unwrap();
         index
             .reconcile(scanned(
@@ -129,10 +126,7 @@ fn persists_entries_settings_and_distinguishes_empty_scan_from_unscanned() {
     assert_eq!(index.selected_drives().unwrap(), vec![selected_drive]);
     assert!(index.scan_state(Mode::Media).unwrap().is_some());
     assert!(index.scan_state(Mode::Docs).unwrap().is_some());
-    assert_eq!(
-        index.query(QueryFilter::new(Mode::Docs)).unwrap().total,
-        0
-    );
+    assert_eq!(index.query(QueryFilter::new(Mode::Docs)).unwrap().total, 0);
     assert!(index.scan_state(Mode::Docs).unwrap().is_some());
 }
 
@@ -142,7 +136,9 @@ fn unverified_scan_preserves_scan_state_but_verified_empty_scan_records_it() {
     let database = directory.path().join("index.sqlite");
     let mut index = Index::open(&database).unwrap();
     let mut unverified = scanned(Mode::Docs, Vec::new(), Vec::new());
-    unverified.unverified_paths.push(directory.path().to_path_buf());
+    unverified
+        .unverified_paths
+        .push(directory.path().to_path_buf());
     index.reconcile(unverified.clone()).unwrap();
     assert_eq!(index.scan_state(Mode::Docs).unwrap(), None);
 
@@ -220,7 +216,7 @@ fn removal_preserves_entries_when_verified_drive_differs() {
         ))
         .unwrap();
 
-    let other_drive = if drive_root(root) == PathBuf::from(r"D:\") {
+    let other_drive = if drive_root(root).as_path() == Path::new(r"D:\") {
         PathBuf::from(r"E:\")
     } else {
         PathBuf::from(r"D:\")
@@ -268,11 +264,36 @@ fn query_searches_filters_and_pages_stably_with_mode_isolation() {
         ),
     ];
     let page_entries = [
-        entry(&page_folder.join("Zulu.jpg"), Mode::Media, Category::Image, 1_710_460_800),
-        entry(&page_folder.join("alpha.png"), Mode::Media, Category::Image, 1_710_460_800),
-        entry(&page_folder.join("Mike.gif"), Mode::Media, Category::Image, 1_710_460_800),
-        entry(&page_folder.join("beta.webp"), Mode::Media, Category::Image, 1_710_460_800),
-        entry(&page_folder.join("Echo.bmp"), Mode::Media, Category::Image, 1_710_460_800),
+        entry(
+            &page_folder.join("Zulu.jpg"),
+            Mode::Media,
+            Category::Image,
+            1_710_460_800,
+        ),
+        entry(
+            &page_folder.join("alpha.png"),
+            Mode::Media,
+            Category::Image,
+            1_710_460_800,
+        ),
+        entry(
+            &page_folder.join("Mike.gif"),
+            Mode::Media,
+            Category::Image,
+            1_710_460_800,
+        ),
+        entry(
+            &page_folder.join("beta.webp"),
+            Mode::Media,
+            Category::Image,
+            1_710_460_800,
+        ),
+        entry(
+            &page_folder.join("Echo.bmp"),
+            Mode::Media,
+            Category::Image,
+            1_710_460_800,
+        ),
     ];
     let mut index = Index::open(root.join("index.sqlite")).unwrap();
     let mut media_batch = files[..3].to_vec();
@@ -396,12 +417,7 @@ fn reconciliation_replaces_only_exact_verified_directories_and_preserves_unverif
     let verified = root.join("Verified");
     let unverified = root.join("Unverified");
     let sibling = root.join("Verified-old");
-    let old_verified = entry(
-        &verified.join("stale.jpg"),
-        Mode::Media,
-        Category::Image,
-        1,
-    );
+    let old_verified = entry(&verified.join("stale.jpg"), Mode::Media, Category::Image, 1);
     let unverified_child = unverified.join("Blocked");
     let old_unverified = entry(
         &unverified_child.join("keep.jpg"),
@@ -415,12 +431,7 @@ fn reconciliation_replaces_only_exact_verified_directories_and_preserves_unverif
         Category::Image,
         1,
     );
-    let new_verified = entry(
-        &verified.join("fresh.jpg"),
-        Mode::Media,
-        Category::Image,
-        2,
-    );
+    let new_verified = entry(&verified.join("fresh.jpg"), Mode::Media, Category::Image, 2);
 
     let mut index = Index::open(root.join("index.sqlite")).unwrap();
     index
@@ -466,7 +477,10 @@ fn compare_paths_treats_ascii_case_variants_as_equal_and_non_ascii_as_ambiguous(
         PathRelation::Equal
     );
     assert_eq!(
-        compare_paths(Path::new("C:/Users/Shiori/Photos/a.jpg"), Path::new("c:/USERS/shiori")),
+        compare_paths(
+            Path::new("C:/Users/Shiori/Photos/a.jpg"),
+            Path::new("c:/USERS/shiori")
+        ),
         PathRelation::Descendant
     );
     assert_eq!(
@@ -491,8 +505,18 @@ fn reconciliation_treats_ascii_case_variants_as_the_same_folder() {
         .reconcile(scanned(
             Mode::Media,
             vec![
-                entry(&indexed_folder.join("keep.jpg"), Mode::Media, Category::Image, 1),
-                entry(&sibling.join("sibling.jpg"), Mode::Media, Category::Image, 1),
+                entry(
+                    &indexed_folder.join("keep.jpg"),
+                    Mode::Media,
+                    Category::Image,
+                    1,
+                ),
+                entry(
+                    &sibling.join("sibling.jpg"),
+                    Mode::Media,
+                    Category::Image,
+                    1,
+                ),
             ],
             vec![indexed_folder.clone(), sibling.clone()],
         ))
@@ -523,7 +547,12 @@ fn reconciliation_preserves_non_ascii_case_variants() {
     index
         .reconcile(scanned(
             Mode::Media,
-            vec![entry(&indexed_folder.join("keep.jpg"), Mode::Media, Category::Image, 1)],
+            vec![entry(
+                &indexed_folder.join("keep.jpg"),
+                Mode::Media,
+                Category::Image,
+                1,
+            )],
             vec![indexed_folder.clone()],
         ))
         .unwrap();
@@ -558,8 +587,18 @@ fn removal_respects_case_variant_siblings() {
         .reconcile(scanned(
             Mode::Media,
             vec![
-                entry(&indexed_folder.join("keep.jpg"), Mode::Media, Category::Image, 1),
-                entry(&sibling.join("sibling.jpg"), Mode::Media, Category::Image, 1),
+                entry(
+                    &indexed_folder.join("keep.jpg"),
+                    Mode::Media,
+                    Category::Image,
+                    1,
+                ),
+                entry(
+                    &sibling.join("sibling.jpg"),
+                    Mode::Media,
+                    Category::Image,
+                    1,
+                ),
             ],
             vec![indexed_folder.clone(), sibling.clone()],
         ))
@@ -584,10 +623,7 @@ fn removal_respects_case_variant_siblings() {
         .map(|item| item.full_path)
         .collect();
     assert_eq!(remaining, vec![sibling.join("sibling.jpg")]);
-    assert_eq!(
-        index.query(QueryFilter::new(Mode::Docs)).unwrap().total,
-        0
-    );
+    assert_eq!(index.query(QueryFilter::new(Mode::Docs)).unwrap().total, 0);
 }
 
 #[test]
@@ -595,18 +631,8 @@ fn failed_reconciliation_rolls_back_deletions_insertions_and_scan_state() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("index.sqlite");
     let folder = directory.path().join("Folder");
-    let old = entry(
-        &folder.join("old.jpg"),
-        Mode::Media,
-        Category::Image,
-        1,
-    );
-    let new = entry(
-        &folder.join("new.jpg"),
-        Mode::Media,
-        Category::Image,
-        2,
-    );
+    let old = entry(&folder.join("old.jpg"), Mode::Media, Category::Image, 1);
+    let new = entry(&folder.join("new.jpg"), Mode::Media, Category::Image, 2);
     let mut index = Index::open(&database).unwrap();
     index
         .reconcile(scanned(
@@ -626,11 +652,7 @@ fn failed_reconciliation_rolls_back_deletions_insertions_and_scan_state() {
         .unwrap();
     drop(connection);
 
-    let error = index.reconcile(scanned(
-        Mode::Media,
-        vec![new.clone()],
-        vec![folder],
-    ));
+    let error = index.reconcile(scanned(Mode::Media, vec![new.clone()], vec![folder]));
     assert!(error.is_err());
     let queried = index.query(QueryFilter::new(Mode::Media)).unwrap();
     assert_eq!(queried.total, 1);
@@ -673,11 +695,7 @@ fn database_round_trip_preserves_non_unicode_windows_paths_and_names() {
 
     let mut index = Index::open(&database).unwrap();
     index
-        .reconcile(scanned(
-            Mode::Media,
-            vec![item],
-            vec![folder],
-        ))
+        .reconcile(scanned(Mode::Media, vec![item], vec![folder]))
         .unwrap();
     let returned = index
         .query(QueryFilter::new(Mode::Media))
@@ -695,7 +713,10 @@ fn path_key_folds_ascii_case_and_keeps_component_boundaries_and_non_ascii_distin
         path_key(Path::new("root/Archive/Photo.JPG")),
         path_key(Path::new("root/archive/photo.jpg"))
     );
-    assert_ne!(path_key(Path::new("root/ab")), path_key(Path::new("root/a/b")));
+    assert_ne!(
+        path_key(Path::new("root/ab")),
+        path_key(Path::new("root/a/b"))
+    );
     assert_ne!(path_key(Path::new("root/Ä")), path_key(Path::new("root/ä")));
     assert_eq!(
         compare_paths(Path::new("root/Ä"), Path::new("root/ä")),
@@ -711,8 +732,14 @@ fn path_key_normalizes_windows_separators_and_trailing_separators() {
     assert_eq!(path_key(backslash), path_key(slash));
     assert_eq!(ascii_fold_key(backslash), ascii_fold_key(slash));
     assert_eq!(compare_paths(backslash, slash), PathRelation::Equal);
-    assert_eq!(path_key(Path::new(r"C:\Folder\")), path_key(Path::new("C:/folder")));
-    assert_ne!(path_key(Path::new(r"C:\ab")), path_key(Path::new(r"C:\a\b")));
+    assert_eq!(
+        path_key(Path::new(r"C:\Folder\")),
+        path_key(Path::new("C:/folder"))
+    );
+    assert_ne!(
+        path_key(Path::new(r"C:\ab")),
+        path_key(Path::new(r"C:\a\b"))
+    );
 }
 
 const V1_SCHEMA: &str = "
