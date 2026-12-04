@@ -65,10 +65,13 @@ the first page. Clearing the parent filter removes this scope.
 The UI constructs a temporary folder hierarchy from only the current
 `QueryPage.entries`. Add ancestor folder nodes only where a current-page
 result requires them; render files as leaves. Expanding or collapsing a node
-does not enumerate the disk. Since the tree is rebuilt from the filtered page,
-all active filters and page limits bound the displayed hierarchy. Keep
-expanded state in memory for the active view. Flat List displays the same
-page without the hierarchy.
+does not enumerate the disk. Clicking a folder's expand arrow toggles only
+its expansion and never changes the folder filter. Clicking its name selects
+that folder as the recursive filter and ensures it is expanded; clicking the
+name of the already-active folder collapses it without clearing the filter.
+Since the tree is rebuilt from the filtered page, all active filters and page
+limits bound the displayed hierarchy. Keep expanded state in memory for the
+active view. Flat List displays the same page without the hierarchy.
 
 No separate RustyFiles model or database migration is needed. The recursive
 parent predicate is the only index-query behavior change; preserve ordering,
@@ -88,16 +91,23 @@ Use the existing egui application:
 - Keep status feedback visible for scan state/progress, result count and page,
   privilege state, launch errors, and UAC outcomes.
 
-Clicking a folder toggles its expansion and selects it as the recursive parent
-filter, reloading the matching results from page one. The tree and flat list
-share the same file selection and actions. Files support Open, Open containing
+Clicking a folder's name selects it as the recursive parent filter and expands
+it, reloading the matching results from page one; clicking the active folder
+name collapses it without clearing the filter. Clicking the expand arrow only
+toggles expansion. The tree and flat list share
+the same file selection and actions. Files support Open, Open containing
 folder, and Open with…; folder nodes support opening the folder in Explorer.
-Use clear labels and status messages for these actions.
+For a file's Open containing folder action,
+launch `explorer.exe /select,"<path>"` so Explorer selects that file in its
+parent folder. Use clear labels and status messages for these actions.
 
 Before attempting to open an indexed file, preserve Shiori's existing
 verification and missing-file repair. If the file exists, first try its
 Windows default handler. Only a definite missing-association error opens the
-Windows Open With chooser; other shell errors are reported without a
+Windows Open With chooser; identify it by Windows error codes, not localized
+error text. Match `ERROR_NO_ASSOCIATION` (1155), the legacy
+`SE_ERR_NOASSOC` (31), or `HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION)` as
+applicable to the shell API in use. Other shell errors are reported without a
 success-shaped fallback. An explicit Open with… action opens the chooser
 directly. Cancelling the chooser is not an error. Use focused Windows shell
 APIs and Rusty's shell-action patterns rather than bringing in its full shell
@@ -128,14 +138,21 @@ cancellation or elevation cancellation as a successful file launch.
 Add targeted coverage for:
 
 - Recursive folder queries, including direct files, nested files, case
-  handling, and similarly prefixed sibling folders; ensure search, category,
-  drive, and month filters and pagination compose with the scope.
+  handling, similarly prefixed sibling folders, and drive-root scopes such as
+  `C:\`; ensure the root matches descendants on `C:` but not paths on `D:`,
+  including when path inputs have redundant trailing separators. Ensure
+  search, category, drive, and month filters and pagination compose with the
+  scope.
 - Building and collapsing the page-scoped tree, and selecting a folder to
-  reset pagination and reload recursively filtered results.
+  reset pagination and reload recursively filtered results; verify the
+  expand-arrow toggles only expansion, a non-active folder name selects and
+  expands, and the active folder name can collapse without clearing its filter.
 - Readable size and modified-time formatting at unit boundaries and valid
   timestamps.
-- Default-handler launch, missing-association fallback, explicit Open with,
-  missing files, other launch errors, and chooser cancellation.
+- Default-handler launch, error-code-based missing-association fallback
+  (including the applicable Win32/HRESULT forms), explicit Open with,
+  Explorer selection of a file in its parent folder, missing files, other
+  launch errors, and chooser cancellation.
 - Administrator detection/relaunch handling, including successful launch,
   UAC cancellation, and other failures where the test environment permits.
 
