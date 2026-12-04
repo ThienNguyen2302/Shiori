@@ -1,4 +1,5 @@
 pub mod config;
+pub mod folder_tree;
 pub mod index;
 pub mod paths;
 pub mod repair;
