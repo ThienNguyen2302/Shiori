@@ -73,13 +73,54 @@ cargo test classify_extension
 On first launch, Shiori asks for local-only indexing consent and selected drive
 roots. Switching to an unscanned mode does not start a scan automatically.
 
+The window has a compact top bar (Media/Docs mode switch and Administrator
+status), a filter and scan section, a results area, and a status bar showing
+the current status message, worker state, result count/page, and privilege
+level.
+
 Available actions include:
 
 - Full rescan of the active mode
 - Recursive rescan of a selected folder
 - Search and category, drive, parent-folder, and modified-month filters
 - Open a file with the OS default application
-- Open the file's containing folder
+- Open a file with a chosen app ("Open with…")
+- Open the file's containing folder with the file selected in Explorer
+- Open the active folder filter in Explorer
+
+### Browsing results
+
+Results can be shown as a **Folder Tree** or a **Flat List**. The tree is built
+only from the current filtered result page, so it stays fast and does not list
+every folder on disk.
+
+- Click a folder's arrow to expand or collapse it without changing filters.
+- Click a folder's name to filter results to that folder and its subfolders;
+  clicking the already-active folder name expands or collapses it.
+- Folders that contain only a single subfolder and no files on the page are
+  shown as one combined row.
+- The parent-folder filter is recursive: it includes all subfolders.
+- Sizes are shown in readable units (B, KB, MB, GB) and modification times as
+  local `YYYY-MM-DD HH:MM`; hover a size for the exact byte count.
+- Double-click a file to open it, or right-click it for Open, Open with…, and
+  Open containing folder.
+
+### Opening files
+
+**Open** first launches the OS default application. If Windows reports that no
+application is associated with the file type, Shiori shows the Windows
+"Open with" chooser instead. **Open with…** always shows the chooser. Missing
+files trigger the repair behavior below, and launch failures are reported in
+the status bar.
+
+### Administrator mode
+
+Shiori detects at startup whether it runs with Administrator rights. When it
+does not, **Relaunch as Administrator** asks Windows (UAC) to start an elevated
+instance and closes the current window once that succeeds. Declining the UAC
+prompt keeps the current, non-elevated instance running. Administrator mode is
+optional; it only helps read folders that standard users cannot access. The
+privacy guarantees above apply in both modes.
 
 ## Scan and repair behavior
 

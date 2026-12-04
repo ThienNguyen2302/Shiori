@@ -28,8 +28,17 @@ web application, or content viewer.
 - `index.rs`: SQLite schema, settings, filtering/pagination, reconciliation,
   and repair removal.
 - `paths.rs`: Windows-aware path encoding and component-boundary helpers.
-- `repair.rs`: launch and missing-file/folder self-healing.
-- `ui.rs`: egui state, worker channels, actions, filters, and native UI.
+- `folder_tree.rs`: builds the page-scoped folder tree from query results.
+- `format.rs`: human-readable size and modified-time formatting.
+- `admin.rs`: Administrator detection and UAC relaunch (`ShellExecuteW`
+  `runas`).
+- `repair.rs`: launch and missing-file/folder self-healing. The Windows launch
+  boundary (`SystemRepairLauncher`) opens with the default app via
+  `ShellExecuteW`, shows the Open With chooser via
+  `rundll32.exe shell32.dll,OpenAs_RunDLL`, and selects files with
+  `explorer.exe /select`. Tests inject a `RepairLauncher` instead.
+- `ui.rs`: egui state, worker channels, actions, filters, folder tree/flat
+  list views, and native UI.
 
 ## Change discipline
 
