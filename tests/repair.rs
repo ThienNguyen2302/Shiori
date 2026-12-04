@@ -77,29 +77,65 @@ impl RepairFileSystem for StubFileSystem {
 #[derive(Default)]
 struct RecordingLauncher {
     calls: Mutex<Vec<PathBuf>>,
+    open_with_calls: Mutex<Vec<PathBuf>>,
+    select_calls: Mutex<Vec<PathBuf>>,
     failure: Option<io::ErrorKind>,
+    open_raw_error: Option<i32>,
 }
 
 impl RecordingLauncher {
     fn failing(kind: io::ErrorKind) -> Self {
         Self {
-            calls: Mutex::new(Vec::new()),
             failure: Some(kind),
+            ..Self::default()
+        }
+    }
+
+    /// Fails only the default `open` with a raw OS error code.
+    fn open_failing_with_code(code: i32) -> Self {
+        Self {
+            open_raw_error: Some(code),
+            ..Self::default()
         }
     }
 
     fn calls(&self) -> Vec<PathBuf> {
         self.calls.lock().unwrap().clone()
     }
+
+    fn open_with_calls(&self) -> Vec<PathBuf> {
+        self.open_with_calls.lock().unwrap().clone()
+    }
+
+    fn select_calls(&self) -> Vec<PathBuf> {
+        self.select_calls.lock().unwrap().clone()
+    }
+
+    fn result(&self) -> io::Result<()> {
+        match self.failure {
+            Some(kind) => Err(io::Error::new(kind, "injected launch failure")),
+            None => Ok(()),
+        }
+    }
 }
 
 impl RepairLauncher for RecordingLauncher {
     fn open(&self, path: &Path) -> io::Result<()> {
         self.calls.lock().unwrap().push(path.to_path_buf());
-        match self.failure {
-            Some(kind) => Err(io::Error::new(kind, "injected launch failure")),
-            None => Ok(()),
+        if let Some(code) = self.open_raw_error {
+            return Err(io::Error::from_raw_os_error(code));
         }
+        self.result()
+    }
+
+    fn open_with(&self, path: &Path) -> io::Result<()> {
+        self.open_with_calls.lock().unwrap().push(path.to_path_buf());
+        self.result()
+    }
+
+    fn select_in_explorer(&self, file_path: &Path) -> io::Result<()> {
+        self.select_calls.lock().unwrap().push(file_path.to_path_buf());
+        self.result()
     }
 }
 
@@ -980,15 +1016,15 @@ fn containing_folder_uses_the_indexed_parent_and_reports_open_failures() {
     );
     drop(index);
 
-    let filesystem = Arc::new(StubFileSystem::with(vec![(
-        parent.clone(),
-        MetadataResponse::Kind(PathKind::Directory),
-    )]));
+    let filesystem = Arc::new(StubFileSystem::with(vec![
+        (parent.clone(), MetadataResponse::Kind(PathKind::Directory)),
+        (indexed_file.clone(), MetadataResponse::Kind(PathKind::File)),
+    ]));
     let launcher = Arc::new(RecordingLauncher::failing(io::ErrorKind::PermissionDenied));
     let scanner = Arc::new(RecordingScanner::unused());
     let outcome = run_repair(
         &database,
-        RepairRequest::open_containing_folder(Mode::Docs, indexed_file),
+        RepairRequest::open_containing_folder(Mode::Docs, indexed_file.clone()),
         &dependencies(
             Arc::clone(&filesystem),
             Arc::clone(&launcher),
@@ -997,7 +1033,216 @@ fn containing_folder_uses_the_indexed_parent_and_reports_open_failures() {
     );
 
     assert_failure_mentions(&outcome, "launch");
+    assert_eq!(launcher.select_calls(), vec![indexed_file]);
+    assert!(launcher.calls().is_empty());
+    assert!(scanner.requests().is_empty());
+}
+
+#[test]
+fn containing_folder_opens_the_parent_when_the_file_is_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let parent = directory.path().join("Docs");
+    let indexed_file = parent.join("gone.pdf");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Docs,
+            vec![entry(&indexed_file, Mode::Docs, Category::Document)],
+            vec![parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let filesystem = Arc::new(StubFileSystem::with(vec![
+        (parent.clone(), MetadataResponse::Kind(PathKind::Directory)),
+        (indexed_file.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+    ]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let scanner = Arc::new(RecordingScanner::unused());
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_containing_folder(Mode::Docs, indexed_file),
+        &dependencies(filesystem, Arc::clone(&launcher), scanner),
+    );
+
+    assert_eq!(
+        outcome,
+        RepairOutcome::Launched {
+            action: RepairAction::OpenContainingFolder,
+            path: parent.clone(),
+        }
+    );
     assert_eq!(launcher.calls(), vec![parent]);
+    assert!(launcher.select_calls().is_empty());
+}
+
+fn seeded_single_file(directory: &Path) -> (PathBuf, PathBuf) {
+    let database = directory.join("index.sqlite");
+    let parent = directory.join("Docs");
+    let file = parent.join("notes.xyz");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Docs,
+            vec![entry(&file, Mode::Docs, Category::Document)],
+            vec![parent],
+        ),
+    );
+    (database, file)
+}
+
+#[test]
+fn missing_association_falls_back_to_the_open_with_chooser() {
+    let directory = tempfile::tempdir().unwrap();
+    let (database, file) = seeded_single_file(directory.path());
+    let filesystem = Arc::new(StubFileSystem::with(vec![(
+        file.clone(),
+        MetadataResponse::Kind(PathKind::File),
+    )]));
+
+    for code in [31, 1155, 0x8007_0483_u32 as i32] {
+        let launcher = Arc::new(RecordingLauncher::open_failing_with_code(code));
+        let outcome = run_repair(
+            &database,
+            RepairRequest::open_file(Mode::Docs, file.clone()),
+            &dependencies(
+                Arc::clone(&filesystem),
+                Arc::clone(&launcher),
+                Arc::new(RecordingScanner::unused()),
+            ),
+        );
+
+        assert_eq!(outcome, RepairOutcome::OpenWithFallback { path: file.clone() });
+        assert!(outcome.to_string().contains("Open with"));
+        assert_eq!(launcher.calls(), vec![file.clone()]);
+        assert_eq!(launcher.open_with_calls(), vec![file.clone()]);
+    }
+}
+
+#[test]
+fn other_open_errors_do_not_start_the_open_with_chooser() {
+    let directory = tempfile::tempdir().unwrap();
+    let (database, file) = seeded_single_file(directory.path());
+    let filesystem = Arc::new(StubFileSystem::with(vec![(
+        file.clone(),
+        MetadataResponse::Kind(PathKind::File),
+    )]));
+    // ERROR_ACCESS_DENIED
+    let launcher = Arc::new(RecordingLauncher::open_failing_with_code(5));
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_file(Mode::Docs, file.clone()),
+        &dependencies(
+            filesystem,
+            Arc::clone(&launcher),
+            Arc::new(RecordingScanner::unused()),
+        ),
+    );
+
+    assert_failure_mentions(&outcome, "launch failed");
+    assert_eq!(launcher.calls(), vec![file]);
+    assert!(launcher.open_with_calls().is_empty());
+}
+
+#[test]
+fn explicit_open_with_starts_only_the_chooser() {
+    let directory = tempfile::tempdir().unwrap();
+    let (database, file) = seeded_single_file(directory.path());
+    let filesystem = Arc::new(StubFileSystem::with(vec![(
+        file.clone(),
+        MetadataResponse::Kind(PathKind::File),
+    )]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_with(Mode::Docs, file.clone()),
+        &dependencies(
+            filesystem,
+            Arc::clone(&launcher),
+            Arc::new(RecordingScanner::unused()),
+        ),
+    );
+
+    assert_eq!(
+        outcome,
+        RepairOutcome::Launched {
+            action: RepairAction::OpenWith,
+            path: file.clone(),
+        }
+    );
+    assert!(launcher.calls().is_empty());
+    assert_eq!(launcher.open_with_calls(), vec![file]);
+}
+
+#[test]
+fn explicit_open_with_failure_is_reported() {
+    let directory = tempfile::tempdir().unwrap();
+    let (database, file) = seeded_single_file(directory.path());
+    let filesystem = Arc::new(StubFileSystem::with(vec![(
+        file.clone(),
+        MetadataResponse::Kind(PathKind::File),
+    )]));
+    let launcher = Arc::new(RecordingLauncher::failing(io::ErrorKind::NotFound));
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_with(Mode::Docs, file),
+        &dependencies(
+            filesystem,
+            Arc::clone(&launcher),
+            Arc::new(RecordingScanner::unused()),
+        ),
+    );
+
+    assert_failure_mentions(&outcome, "Open with");
+}
+
+#[test]
+fn open_folder_launches_only_existing_directories_without_an_index_entry() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let folder = directory.path().join("Unindexed Folder");
+    let file = directory.path().join("file.txt");
+    let missing = directory.path().join("Missing");
+    let filesystem = Arc::new(StubFileSystem::with(vec![
+        (folder.clone(), MetadataResponse::Kind(PathKind::Directory)),
+        (file.clone(), MetadataResponse::Kind(PathKind::File)),
+        (missing.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+    ]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let scanner = Arc::new(RecordingScanner::unused());
+    let dependencies = dependencies(filesystem, Arc::clone(&launcher), Arc::clone(&scanner));
+
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_folder(Mode::Media, folder.clone()),
+        &dependencies,
+    );
+    assert_eq!(
+        outcome,
+        RepairOutcome::Launched {
+            action: RepairAction::OpenFolder,
+            path: folder.clone(),
+        }
+    );
+
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_folder(Mode::Media, file),
+        &dependencies,
+    );
+    assert_failure_mentions(&outcome, "not a folder");
+
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_folder(Mode::Media, missing),
+        &dependencies,
+    );
+    assert_failure_mentions(&outcome, "missing");
+
+    assert_eq!(launcher.calls(), vec![folder]);
     assert!(scanner.requests().is_empty());
 }
 

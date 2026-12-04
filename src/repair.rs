@@ -21,7 +21,9 @@ const LOOKUP_PAGE_SIZE: u32 = 256;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RepairAction {
     OpenFile,
+    OpenWith,
     OpenContainingFolder,
+    OpenFolder,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,9 +42,26 @@ impl RepairRequest {
         }
     }
 
+    pub fn open_with(mode: Mode, path: impl Into<PathBuf>) -> Self {
+        Self {
+            action: RepairAction::OpenWith,
+            mode,
+            path: path.into(),
+        }
+    }
+
     pub fn open_containing_folder(mode: Mode, path: impl Into<PathBuf>) -> Self {
         Self {
             action: RepairAction::OpenContainingFolder,
+            mode,
+            path: path.into(),
+        }
+    }
+
+    /// Opens a folder chosen in the folder tree. The folder need not be an indexed entry.
+    pub fn open_folder(mode: Mode, path: impl Into<PathBuf>) -> Self {
+        Self {
+            action: RepairAction::OpenFolder,
             mode,
             path: path.into(),
         }
@@ -53,6 +72,11 @@ impl RepairRequest {
 pub enum RepairOutcome {
     Launched {
         action: RepairAction,
+        path: PathBuf,
+    },
+    /// The default open found no associated app, so the Windows "Open with" chooser was
+    /// started instead.
+    OpenWithFallback {
         path: PathBuf,
     },
     ParentRefreshed {
@@ -82,9 +106,26 @@ impl fmt::Display for RepairOutcome {
                 path,
             } => write!(formatter, "Opened file '{}'.", path.display()),
             Self::Launched {
+                action: RepairAction::OpenWith,
+                path,
+            } => write!(
+                formatter,
+                "Started the Open with chooser for '{}'.",
+                path.display()
+            ),
+            Self::Launched {
                 action: RepairAction::OpenContainingFolder,
                 path,
             } => write!(formatter, "Opened containing folder '{}'.", path.display()),
+            Self::Launched {
+                action: RepairAction::OpenFolder,
+                path,
+            } => write!(formatter, "Opened folder '{}'.", path.display()),
+            Self::OpenWithFallback { path } => write!(
+                formatter,
+                "No default app is associated with '{}'; started the Open with chooser.",
+                path.display()
+            ),
             Self::ParentRefreshed { parent, report } => write!(
                 formatter,
                 "Refreshed '{}' ({} updated, {} removed).",
@@ -119,7 +160,13 @@ pub trait RepairFileSystem: Send + Sync {
 }
 
 pub trait RepairLauncher: Send + Sync {
+    /// Opens `path` with its default handler. A missing file association must be reported
+    /// through the raw OS error code so the caller can fall back to the Open with chooser.
     fn open(&self, path: &Path) -> io::Result<()>;
+    /// Starts the Windows Open with chooser for `path`.
+    fn open_with(&self, path: &Path) -> io::Result<()>;
+    /// Opens the folder containing `file_path` with the file selected.
+    fn select_in_explorer(&self, file_path: &Path) -> io::Result<()>;
 }
 
 pub trait RepairScanner: Send + Sync {
@@ -220,9 +267,129 @@ pub struct SystemRepairLauncher;
 
 impl RepairLauncher for SystemRepairLauncher {
     fn open(&self, path: &Path) -> io::Result<()> {
-        opener::open(path)
-            .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))
+        system_shell_open(path)
     }
+
+    fn open_with(&self, path: &Path) -> io::Result<()> {
+        start_open_with_dialog(path)
+    }
+
+    fn select_in_explorer(&self, file_path: &Path) -> io::Result<()> {
+        start_explorer_selection(file_path)
+    }
+}
+
+const SE_ERR_NOASSOC: i32 = 31;
+const ERROR_NO_ASSOCIATION: i32 = 1155;
+// HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION) = 0x80070483.
+const HRESULT_NO_ASSOCIATION: i32 = 0x8007_0483_u32 as i32;
+
+/// True only for the documented "no application is associated" codes.
+fn is_missing_association(code: i32) -> bool {
+    matches!(
+        code,
+        SE_ERR_NOASSOC | ERROR_NO_ASSOCIATION | HRESULT_NO_ASSOCIATION
+    )
+}
+
+#[cfg(windows)]
+fn system_shell_open(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let file: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `file` is NUL-terminated and outlives the call; null pointers select the
+    // default verb, no parameters, and no working directory as documented.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(shell_execute_error(code))
+    }
+}
+
+/// Converts a `ShellExecuteW` result at or below 32 into an `io::Error` that keeps a numeric
+/// code. `SE_ERR_NOASSOC` is reported as `ERROR_NO_ASSOCIATION` so its message is accurate.
+#[cfg(windows)]
+fn shell_execute_error(code: isize) -> io::Error {
+    match code {
+        0 => io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "the system is out of memory or resources",
+        ),
+        31 => io::Error::from_raw_os_error(ERROR_NO_ASSOCIATION),
+        // These ShellExecute codes share their values with the equivalent Win32 errors.
+        2 | 3 | 5 | 8 | 11 => io::Error::from_raw_os_error(code as i32),
+        other => io::Error::other(format!("ShellExecute failed with code {other}")),
+    }
+}
+
+#[cfg(not(windows))]
+fn system_shell_open(path: &Path) -> io::Result<()> {
+    opener::open(path).map_err(|error| io::Error::other(error.to_string()))
+}
+
+#[cfg(windows)]
+fn start_open_with_dialog(path: &Path) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    // rundll32 hands the rest of its command line to OpenAs_RunDLL verbatim, which expects the
+    // bare path. The lossless OsStr path is passed without reconstructing it from display text.
+    std::process::Command::new("rundll32.exe")
+        .arg("shell32.dll,OpenAs_RunDLL")
+        .raw_arg(path.as_os_str())
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(not(windows))]
+fn start_open_with_dialog(_path: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the Open with chooser is only available on Windows",
+    ))
+}
+
+#[cfg(windows)]
+fn start_explorer_selection(file_path: &Path) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    std::process::Command::new("explorer.exe")
+        .raw_arg(explorer_select_argument(file_path))
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(not(windows))]
+fn start_explorer_selection(file_path: &Path) -> io::Result<()> {
+    let parent = file_path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "the file has no containing folder")
+    })?;
+    system_shell_open(parent)
+}
+
+/// Builds `/select,"<path>"` from `OsStr` parts. Windows paths cannot contain `"`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn explorer_select_argument(file_path: &Path) -> std::ffi::OsString {
+    let mut argument = std::ffi::OsString::from("/select,\"");
+    argument.push(file_path.as_os_str());
+    argument.push("\"");
+    argument
 }
 
 pub struct SystemRepairScanner;
@@ -253,6 +420,9 @@ pub fn execute_repair(
     if let Err(message) = validate_action_path(&request.path) {
         return failed(&request, request.path.clone(), message);
     }
+    if request.action == RepairAction::OpenFolder {
+        return open_folder(request, dependencies);
+    }
 
     let (mut index, entry) = match open_indexed_entry(database_path.as_ref(), &request) {
         Ok(indexed) => indexed,
@@ -260,12 +430,35 @@ pub fn execute_repair(
     };
 
     match request.action {
-        RepairAction::OpenFile => {
+        RepairAction::OpenFile | RepairAction::OpenWith => {
             open_file_or_repair(request, &mut index, entry, cancel, dependencies)
         }
         RepairAction::OpenContainingFolder => {
             open_containing_folder(request, entry, dependencies)
         }
+        RepairAction::OpenFolder => unreachable!("folder requests return before index lookup"),
+    }
+}
+
+fn open_folder(request: RepairRequest, dependencies: &RepairDependencies) -> RepairOutcome {
+    let folder = request.path.clone();
+    match dependencies.filesystem.metadata(&folder) {
+        Ok(PathKind::Directory) => launch(&request, folder, dependencies.launcher.as_ref()),
+        Ok(PathKind::File | PathKind::Other) => failed(
+            &request,
+            folder,
+            "The selected path is not a folder.".to_owned(),
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => failed(
+            &request,
+            folder,
+            "The selected folder is missing.".to_owned(),
+        ),
+        Err(error) => failed(
+            &request,
+            folder,
+            format!("The selected folder could not be inspected: {error}"),
+        ),
     }
 }
 
@@ -377,7 +570,23 @@ fn open_containing_folder(
     }
 
     match dependencies.filesystem.metadata(&parent) {
-        Ok(PathKind::Directory) => launch(&request, parent, dependencies.launcher.as_ref()),
+        Ok(PathKind::Directory) => {
+            let launcher = dependencies.launcher.as_ref();
+            // Select the file in Explorer only when it still exists as a file; otherwise
+            // open the verified folder itself.
+            let file = entry.full_path;
+            let result = match dependencies.filesystem.metadata(&file) {
+                Ok(PathKind::File) => launcher.select_in_explorer(&file),
+                _ => launcher.open(&parent),
+            };
+            match result {
+                Ok(()) => RepairOutcome::Launched {
+                    action: request.action,
+                    path: parent,
+                },
+                Err(error) => failed(&request, parent, format!("The launch failed: {error}")),
+            }
+        }
         Ok(PathKind::File | PathKind::Other) => failed(
             &request,
             parent,
@@ -796,11 +1005,41 @@ fn launch(
     path: PathBuf,
     launcher: &dyn RepairLauncher,
 ) -> RepairOutcome {
+    if request.action == RepairAction::OpenWith {
+        return match launcher.open_with(&path) {
+            Ok(()) => RepairOutcome::Launched {
+                action: request.action,
+                path,
+            },
+            Err(error) => failed(
+                request,
+                path,
+                format!("The Open with chooser could not be started: {error}"),
+            ),
+        };
+    }
+
     match launcher.open(&path) {
         Ok(()) => RepairOutcome::Launched {
             action: request.action,
             path,
         },
+        Err(error)
+            if request.action == RepairAction::OpenFile
+                && error.raw_os_error().is_some_and(is_missing_association) =>
+        {
+            match launcher.open_with(&path) {
+                Ok(()) => RepairOutcome::OpenWithFallback { path },
+                Err(fallback_error) => failed(
+                    request,
+                    path,
+                    format!(
+                        "No default app is associated with this file, and the Open with \
+                         chooser could not be started: {fallback_error}"
+                    ),
+                ),
+            }
+        }
         Err(error) => failed(
             request,
             path,
@@ -818,5 +1057,26 @@ fn failed(
         action: request.action,
         path,
         message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_association_codes_are_recognized() {
+        assert!(is_missing_association(31));
+        assert!(is_missing_association(1155));
+        assert!(is_missing_association(0x8007_0483_u32 as i32));
+        assert!(!is_missing_association(2));
+        assert!(!is_missing_association(5));
+        assert!(!is_missing_association(0));
+    }
+
+    #[test]
+    fn explorer_select_argument_quotes_the_path() {
+        let argument = explorer_select_argument(Path::new(r"C:\Media\My Photo.jpg"));
+        assert_eq!(argument, std::ffi::OsString::from(r#"/select,"C:\Media\My Photo.jpg""#));
     }
 }

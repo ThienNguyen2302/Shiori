@@ -521,25 +521,33 @@ impl ApplicationState {
             self.set_status_error("Select a result before opening it.");
             return;
         };
+        let path = selection.full_path.clone();
         let request = match action {
-            RepairAction::OpenFile => RepairRequest::open_file(
-                self.active_mode,
-                selection.full_path.clone(),
-            ),
-            RepairAction::OpenContainingFolder => RepairRequest::open_containing_folder(
-                self.active_mode,
-                selection.full_path.clone(),
-            ),
+            RepairAction::OpenFile => RepairRequest::open_file(self.active_mode, path),
+            RepairAction::OpenWith => RepairRequest::open_with(self.active_mode, path),
+            RepairAction::OpenContainingFolder => {
+                RepairRequest::open_containing_folder(self.active_mode, path)
+            }
+            RepairAction::OpenFolder => RepairRequest::open_folder(self.active_mode, path),
         };
+        self.start_repair(request);
+    }
+
+    fn start_repair(&mut self, request: RepairRequest) {
+        if self.requires_setup() || self.is_busy() {
+            return;
+        }
         self.active_job = Some(ActiveJob::Repair {
-            mode: self.active_mode,
-            action,
-            path: selection.full_path.clone(),
+            mode: request.mode,
+            action: request.action,
+            path: request.path.clone(),
             cancel_requested: false,
         });
-        self.set_status(match action {
+        self.set_status(match request.action {
             RepairAction::OpenFile => "Opening the selected file...",
-            RepairAction::OpenContainingFolder => "Opening the selected folder...",
+            RepairAction::OpenWith => "Starting the Open with chooser...",
+            RepairAction::OpenContainingFolder => "Opening the containing folder...",
+            RepairAction::OpenFolder => "Opening the folder...",
         });
         self.effects
             .push(ApplicationEffect::StartRepair(request));
@@ -616,15 +624,8 @@ impl ApplicationState {
         let repaired_mode = *mode;
         self.active_job = None;
         match outcome {
-            RepairOutcome::Launched { action, path } => {
-                self.set_status(match action {
-                    RepairAction::OpenFile => {
-                        format!("Opened file '{}'.", path.display())
-                    }
-                    RepairAction::OpenContainingFolder => {
-                        format!("Opened folder '{}'.", path.display())
-                    }
-                });
+            outcome @ (RepairOutcome::Launched { .. } | RepairOutcome::OpenWithFallback { .. }) => {
+                self.set_status(outcome.to_string());
             }
             RepairOutcome::ParentRefreshed { parent, report } => {
                 self.mode_scan_state[mode_index(repaired_mode)] = true;
@@ -1364,6 +1365,13 @@ fn draw_worker_controls(
                         path.display()
                     )
                 }
+                RepairAction::OpenWith => {
+                    format!(
+                        "Choosing an app for {} file: {}",
+                        mode_label(*mode),
+                        path.display()
+                    )
+                }
                 RepairAction::OpenContainingFolder => {
                     format!(
                         "Opening containing folder for {} file: {}",
@@ -1371,6 +1379,7 @@ fn draw_worker_controls(
                         path.display()
                     )
                 }
+                RepairAction::OpenFolder => format!("Opening folder: {}", path.display()),
             });
             if ui
                 .add_enabled(
