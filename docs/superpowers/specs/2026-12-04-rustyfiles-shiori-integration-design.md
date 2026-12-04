@@ -1,0 +1,152 @@
+# RustyFiles and Shiori Integration Design
+
+## Purpose and scope
+
+Integrate selected RustyFiles ideas into Shiori without replacing Shiori's
+local metadata indexer, Media and Docs modes, search/filter behavior, scanning
+controls, or missing-file repair. The result remains one native Rust desktop
+application and executable, with no RustyFiles workspace or unrelated file
+manager features in Shiori's build.
+
+The interface will become a structured desktop layout with a page-scoped
+folder tree, readable metadata, file actions, and Windows administrator
+status and relaunch. Indexing remains explicit and local; this design adds no
+automatic scanning or directory watchers.
+
+## Integration approach
+
+Three approaches were considered:
+
+1. **Adapt focused patterns into Shiori (selected).** Keep Shiori's scanner,
+   SQLite index, and application state. Reuse relevant RustyFiles concepts for
+   formatting, a pure folder-tree model, Windows shell actions, and elevation.
+   This preserves Shiori's guarantees and avoids importing unrelated
+   dependencies.
+2. **Replace Shiori indexing with RustyFiles indexing.** This would require
+   reconciling its whole-root name index and refresh model with Shiori's
+   mode-specific scans, query filters, transactional reconciliation, and
+   missing-file repair. It risks losing existing behavior and is not selected.
+3. **Import RustyFiles crates or workspace broadly.** This introduces a large
+   Windows file-manager dependency/build surface, including unrelated
+   subsystems, and is not selected.
+
+RustyFiles' `rf-core/src/entry.rs` provides a useful metadata-model reference,
+`rf-core/src/format.rs` demonstrates readable metadata formatting,
+`rf-core/src/navtree.rs` separates tree state from UI, and `rf-win/src/shell.rs`
+and `rf-win/src/dock/startapps.rs` demonstrate Windows shell and elevation
+flows. These are references for focused adaptations, not new workspace
+dependencies. RustyFiles' `rf-win/src/listing.rs` lists one directory and its
+`rf-win/src/nameindex.rs` implements a different whole-root index; neither
+replaces Shiori's recursive `jwalk` scanner and transactional SQLite index.
+If implementation code is adapted directly, preserve the applicable MIT
+copyright and license notices.
+
+## Data model, index, and folder filter
+
+Shiori's existing `scanner::Entry` remains the canonical indexed item. It
+already carries the native full path, file name, extension, parent folder,
+drive, size in bytes, Unix modification timestamp, category, and mode. Keep
+the native paths as identity; do not substitute display strings or
+string-prefix comparisons for path-component-aware comparisons. Convert the
+Unix-seconds timestamp explicitly when rendering it; RustyFiles records
+milliseconds.
+
+The database remains the source of filtered and paginated results. The
+existing parent-folder filter becomes recursive: a selected folder matches
+files whose parent is that folder or a descendant folder. This unified
+behavior applies both when a tree folder is clicked and when the user chooses
+"Use selected result's folder." Combine it with the existing search,
+category, drive, and modified-month filters, and compute the result count and
+page from the same complete predicate. Folder scope must honor Shiori's
+Windows-aware path identity and component boundaries: for example, selecting
+`Photos` must not match `Photos-old`. Selecting a folder resets pagination to
+the first page. Clearing the parent filter removes this scope.
+
+The UI constructs a temporary folder hierarchy from only the current
+`QueryPage.entries`. Add ancestor folder nodes only where a current-page
+result requires them; render files as leaves. Expanding or collapsing a node
+does not enumerate the disk. Since the tree is rebuilt from the filtered page,
+all active filters and page limits bound the displayed hierarchy. Keep
+expanded state in memory for the active view. Flat List displays the same
+page without the hierarchy.
+
+No separate RustyFiles model or database migration is needed. The recursive
+parent predicate is the only index-query behavior change; preserve ordering,
+count, and pagination semantics.
+
+## Desktop layout and actions
+
+Use the existing egui application:
+
+- A compact top bar shows Shiori, the Media/Docs mode switcher, current
+  administrator status, and a Relaunch as Administrator action when needed.
+- Group search, category, drive, parent-folder, modified-month, and scan
+  controls together.
+- Give the main area a Folder Tree / Flat List presentation toggle and
+  spacious results with readable columns, including human-readable size and
+  modified date/time.
+- Keep status feedback visible for scan state/progress, result count and page,
+  privilege state, launch errors, and UAC outcomes.
+
+Clicking a folder toggles its expansion and selects it as the recursive parent
+filter, reloading the matching results from page one. The tree and flat list
+share the same file selection and actions. Files support Open, Open containing
+folder, and Open with…; folder nodes support opening the folder in Explorer.
+Use clear labels and status messages for these actions.
+
+Before attempting to open an indexed file, preserve Shiori's existing
+verification and missing-file repair. If the file exists, first try its
+Windows default handler. Only a definite missing-association error opens the
+Windows Open With chooser; other shell errors are reported without a
+success-shaped fallback. An explicit Open with… action opens the chooser
+directly. Cancelling the chooser is not an error. Use focused Windows shell
+APIs and Rusty's shell-action patterns rather than bringing in its full shell
+crate; if a chooser cannot be started, report that failure.
+
+## Administrator handling
+
+At startup, detect whether the current process has an elevated administrator
+token and show the result in the top bar. When it is not elevated, the user
+may explicitly request relaunch. Start the same executable with Windows'
+`runas` verb so UAC handles consent. Close the current window only after
+Windows reports that the elevated process was successfully started.
+
+Treat UAC cancellation as a normal, visible status update and keep the current
+instance running. Report other launch errors. A normal non-admin launch
+continues to work, and elevation does not change the selected roots,
+indexing-consent rules, or per-user database behavior. Use Shiori's existing
+`windows-sys` dependency with only the required feature additions; do not
+import RustyFiles' Windows crate.
+
+## Errors and testing
+
+Keep shell invocation and elevation behind focused, testable boundaries, in
+line with Shiori's existing injected filesystem and launcher patterns. Never
+hide missing-file, permission, shell, or UAC failures. Do not treat a chooser
+cancellation or elevation cancellation as a successful file launch.
+
+Add targeted coverage for:
+
+- Recursive folder queries, including direct files, nested files, case
+  handling, and similarly prefixed sibling folders; ensure search, category,
+  drive, and month filters and pagination compose with the scope.
+- Building and collapsing the page-scoped tree, and selecting a folder to
+  reset pagination and reload recursively filtered results.
+- Readable size and modified-time formatting at unit boundaries and valid
+  timestamps.
+- Default-handler launch, missing-association fallback, explicit Open with,
+  missing files, other launch errors, and chooser cancellation.
+- Administrator detection/relaunch handling, including successful launch,
+  UAC cancellation, and other failures where the test environment permits.
+
+Keep and run Shiori's existing scanner, index, classification, repair, and UI
+tests. Update `README.md` to document the new layout, recursive parent-folder
+filter behavior, open actions, and administrator relaunch.
+
+## Non-goals
+
+- Replacing Shiori's SQLite index or scanner.
+- Importing RustyFiles' GPUI application, crates, whole-root index, watcher
+  service, previews, archive handling, or general file-management features.
+- Indexing automatically, enumerating folders solely to populate the tree, or
+  changing indexing consent, scan scope, or repair guarantees.
