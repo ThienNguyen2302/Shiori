@@ -10,8 +10,9 @@ manager features in Shiori's build.
 
 The interface will become a structured desktop layout with a page-scoped
 folder tree, readable metadata, file actions, and Windows administrator
-status and relaunch. Indexing remains explicit and local; this design adds no
-automatic scanning or directory watchers.
+status and scan-time elevation. Indexing remains explicit and local; the only
+automatic scan is the continuation of an explicitly requested elevated scan.
+This design adds no directory watchers.
 
 ## Integration approach
 
@@ -81,10 +82,12 @@ count, and pagination semantics.
 
 Use the existing egui application:
 
-- A compact top bar shows Shiori, the Media/Docs mode switcher, current
-  administrator status, and a Relaunch as Administrator action when needed.
+- A compact top bar shows Shiori and the Media/Docs mode switcher. Show
+  administrator status in the status area, not as a standalone relaunch
+  button.
 - Group search, category, drive, parent-folder, modified-month, and scan
-  controls together.
+  controls together in a compact single row at normal widths, using egui's
+  `horizontal_wrapped` so they wrap at narrow widths.
 - Give the main area a Folder Tree / Flat List presentation toggle and
   spacious results with readable columns, including human-readable size and
   modified date/time.
@@ -121,13 +124,15 @@ crate; if a chooser cannot be started, report that failure.
 
 ## Drive and folder scan selection
 
-Offer quick **All** and **Custom** scan choices. All scans the available drive
-roots. Custom uses a native Windows folder picker (`pick_folder` or an Explorer
-folder dialog) to choose one drive root or folder as the scan target. Show the
-chosen target, preserve its native path, and persist confirmed selection for
-subsequent scans. Selecting a drive root also aligns it with that drive's
-selection. Cancelling the picker leaves the previous selection and all other
-state unchanged and is not an error; report an actual picker failure.
+Separate target choices **All** and **Custom…** from the **Scan** or **Rescan**
+action, and offer **Cancel** while a scan is active. All targets the available
+drive roots. Custom opens a native Windows folder picker (`pick_folder`) to
+choose one drive root or folder as the scan target. Show the chosen target,
+preserve its native path, and persist confirmed selection for subsequent
+scans. On selection, align the drive and recursive folder filters with the
+target; for a drive root, select its drive and clear the folder filter.
+Cancelling the picker leaves the previous selection and all other state
+unchanged and is not an error; report an actual picker failure.
 
 An explicitly started custom scan recursively scans only the chosen target
 for the active mode. At scan start, set the active drive filter to the target's
@@ -144,20 +149,47 @@ scan or database failures are reported. Existing consent and explicit-scan
 requirements still apply. This custom target selection supersedes the
 drive-roots-only full-scan selection in the original file-indexer design.
 
-## Administrator handling
+## Scan-time administrator handling
 
-At startup, detect whether the current process has an elevated administrator
-token and show the result in the top bar. When it is not elevated, the user
-may explicitly request relaunch. Start the same executable with Windows'
-`runas` verb so UAC handles consent. Close the current window only after
-Windows reports that the elevated process was successfully started.
+Detect whether the current process has an elevated administrator token and
+show its status in the status area. Apply the same launch flow to Scan and
+Rescan in either mode. If detection fails, report the failure rather than
+silently assuming a privilege state.
 
-Treat UAC cancellation as a normal, visible status update and keep the current
-instance running. Report other launch errors. A normal non-admin launch
-continues to work, and elevation does not change the selected scan scope,
-indexing-consent rules, or per-user database behavior. Use Shiori's existing
-`windows-sys` dependency with only the required feature additions; do not
-import RustyFiles' Windows crate.
+- If elevated, start the requested scan immediately.
+- If not elevated, show a confirmation popup with **Full Scan
+  (Administrator)**, **Standard Scan**, and **Cancel**. Standard Scan starts
+  with current privileges; Cancel closes the popup without starting a scan.
+- Full Scan (Administrator) launches the same executable with the Windows
+  `runas` verb and a one-shot handoff of the requested mode and exact target.
+  For All, the target is the drive-root set resolved for that request.
+  Close the original window only after Windows reports that the new process
+  started successfully. Treat UAC cancellation as a normal status update and
+  keep the original instance open; report other launch failures.
+
+The elevated instance validates the handoff and existing per-user consent,
+then automatically starts the requested scan without another confirmation.
+Preserve native paths and the requesting user's Windows identity in the
+handoff, compare that identity with the elevated process identity, and consume
+the request once. If UAC uses a different Windows user account, do not
+automatically scan its separate index or access the original user's index;
+show an explanation instead. Do not silently substitute a different mode,
+target, or database on handoff failure. An ordinary application launch never
+starts a scan automatically. Use Shiori's existing `windows-sys` dependency
+with only the required feature additions; do not import RustyFiles' Windows
+crate.
+
+## Missing-file notice and cleanup
+
+Before opening an indexed file, keep the existing file verification and
+parent/drive repair checks. When those checks confirm the file is missing,
+show a clear notice that it was deleted or does not exist. Reconcile its
+accessible parent or remove the verified missing-parent subtree using the
+existing transactional repair rules, then refresh the result list and tree after
+the cleanup commits. Do not claim removal succeeded if repair fails or is
+cancelled. Permission errors, disconnected drives, and other unverified
+paths are not proof of deletion: retain their indexed entries and report the
+problem.
 
 ## Errors and testing
 
@@ -184,11 +216,15 @@ Add targeted coverage for:
   (including the applicable Win32/HRESULT forms), explicit Open with,
   Explorer selection of a file in its parent folder, missing files, other
   launch errors, and chooser cancellation.
-- Administrator detection/relaunch handling, including successful launch,
-  UAC cancellation, and other failures where the test environment permits.
+- Scan and rescan confirmation choices, elevated immediate start, exact
+  mode/target handoff and consent checks, different-account rejection, UAC
+  cancellation, and launch failures.
 - Custom root and folder selection, picker cancellation and failure, immediate
   target filtering and pagination reset, and preservation of other indexed
   scopes while confirmed deletions in the verified target are reconciled.
+- Missing-file notice and committed cleanup, including accessible parents,
+  verified missing parents, and preservation on unverified paths or failed
+  repairs.
 - Responsive layout at narrow widths: wrapping controls, accessible collapsed
   columns, and scrolling without clipped or unreachable actions. Manually
   exercise resizing and the native folder picker on Windows.
@@ -196,12 +232,12 @@ Add targeted coverage for:
 Keep and run Shiori's existing scanner, index, classification, repair, and UI
 tests. Update `README.md` to document the new layout, recursive parent-folder
 filter behavior, scan target choices and picker, open actions, and
-administrator relaunch.
+the scan-time elevation and missing-file notices.
 
 ## Non-goals
 
 - Replacing Shiori's SQLite index or scanner.
 - Importing RustyFiles' GPUI application, crates, whole-root index, watcher
   service, previews, archive handling, or general file-management features.
-- Indexing automatically, enumerating folders solely to populate the tree, or
-  changing indexing consent or repair guarantees.
+- Starting scans without an explicit user request, enumerating folders solely
+  to populate the tree, or changing indexing consent or repair guarantees.
