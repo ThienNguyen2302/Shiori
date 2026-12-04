@@ -194,6 +194,21 @@ pub fn path_key(path: &Path) -> Vec<u8> {
     }
 }
 
+/// Lower-inclusive, upper-exclusive `path_key` bounds matching `path` and every descendant.
+/// Because each component ends with a NUL terminator, sibling prefixes such as `Photos-old`
+/// fall outside the range of `Photos`.
+pub fn path_key_prefix_range(path: &Path) -> (Vec<u8>, Vec<u8>) {
+    let lower = path_key(path);
+    let mut upper = lower.clone();
+    let last = upper
+        .iter()
+        .rposition(|byte| *byte != u8::MAX)
+        .expect("path keys begin with a platform tag");
+    upper[last] += 1;
+    upper.truncate(last + 1);
+    (lower, upper)
+}
+
 pub fn drive_root(path: &Path) -> PathBuf {
     let mut root = PathBuf::new();
     for component in path.components() {
@@ -222,4 +237,45 @@ pub fn available_drive_roots() -> Vec<PathBuf> {
 #[cfg(not(windows))]
 pub fn available_drive_roots() -> Vec<PathBuf> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{path_key, path_key_prefix_range};
+    use std::path::Path;
+
+    fn in_path_range(root: &str, candidate: &str) -> bool {
+        let (lower, upper) = path_key_prefix_range(Path::new(root));
+        let key = path_key(Path::new(candidate));
+        lower <= key && key < upper
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_key_prefix_range_respects_components_and_drive_roots() {
+        assert!(in_path_range(r"C:\Photos", r"C:\Photos\one.jpg"));
+        assert!(in_path_range(r"C:\Photos", r"C:\Photos\Nested\two.jpg"));
+        assert!(in_path_range(r"C:\Photos", r"c:\PHOTOS\three.jpg"));
+        assert!(!in_path_range(r"C:\Photos", r"C:\Photos-old\three.jpg"));
+        assert!(!in_path_range(r"C:\Photos", r"C:\Photo\four.jpg"));
+        assert!(in_path_range(r"C:\", r"C:\Photos\one.jpg"));
+        assert!(!in_path_range(r"C:\", r"D:\Photos\one.jpg"));
+        assert_eq!(
+            path_key_prefix_range(Path::new(r"C:\Photos\")),
+            path_key_prefix_range(Path::new(r"C:\Photos\\"))
+        );
+        assert_eq!(
+            path_key_prefix_range(Path::new(r"C:\Photos\")),
+            path_key_prefix_range(Path::new(r"C:\Photos"))
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn path_key_prefix_range_respects_components() {
+        assert!(in_path_range("/photos", "/photos/one.jpg"));
+        assert!(in_path_range("/photos", "/photos/nested/two.jpg"));
+        assert!(!in_path_range("/photos", "/photos-old/three.jpg"));
+        assert!(in_path_range("/", "/photos/one.jpg"));
+    }
 }

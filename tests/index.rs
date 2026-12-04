@@ -356,6 +356,82 @@ fn query_searches_filters_and_pages_stably_with_mode_isolation() {
 }
 
 #[test]
+fn parent_filter_is_recursive_component_safe_and_composes_with_filters_and_pages() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let photos = root.join("Photos");
+    let nested = photos.join("Nested");
+    let sibling = root.join("Photos-old");
+    let direct = entry(&photos.join("direct.jpg"), Mode::Media, Category::Image, 1_705_276_800);
+    let deep = entry(&nested.join("deep.jpg"), Mode::Media, Category::Image, 1_705_276_800);
+    let deep_video = entry(&nested.join("deep.mp4"), Mode::Media, Category::Video, 1_705_276_800);
+    let later = entry(&nested.join("later.jpg"), Mode::Media, Category::Image, 1_710_460_800);
+    let outside = entry(&sibling.join("outside.jpg"), Mode::Media, Category::Image, 1_705_276_800);
+    let mut paged_files: Vec<Entry> = (0..5)
+        .map(|number| {
+            entry(
+                &nested.join(format!("trip-{number}.jpg")),
+                Mode::Media,
+                Category::Image,
+                1_705_276_800,
+            )
+        })
+        .collect();
+    let mut all = vec![
+        direct.clone(),
+        deep.clone(),
+        deep_video.clone(),
+        later.clone(),
+        outside.clone(),
+    ];
+    all.extend(paged_files.iter().cloned());
+    let mut index = Index::open(root.join("index.sqlite")).unwrap();
+    index
+        .reconcile(scanned(
+            Mode::Media,
+            all,
+            vec![photos.clone(), nested.clone(), sibling.clone()],
+        ))
+        .unwrap();
+
+    let mut scoped = QueryFilter::new(Mode::Media);
+    scoped.parent_folder = Some(photos.clone());
+    scoped.limit = 100;
+    let page = index.query(scoped).unwrap();
+    assert_eq!(page.total, 9);
+    let scoped_paths: Vec<PathBuf> = page.entries.into_iter().map(|item| item.full_path).collect();
+    assert!(scoped_paths.contains(&direct.full_path));
+    assert!(scoped_paths.contains(&deep.full_path));
+    assert!(!scoped_paths.contains(&outside.full_path));
+
+    let mut sibling_scope = QueryFilter::new(Mode::Media);
+    sibling_scope.parent_folder = Some(sibling.clone());
+    assert_eq!(index.query(sibling_scope).unwrap().total, 1);
+
+    let mut combined = QueryFilter::new(Mode::Media);
+    combined.parent_folder = Some(photos.clone());
+    combined.search = Some("TRIP".to_owned());
+    combined.category = Some(Category::Image);
+    combined.drive = Some(drive_for(&direct.full_path));
+    combined.modified_month = Some((2024, 1));
+    combined.limit = 2;
+    paged_files.sort_by_key(|item| path_key(&item.full_path));
+    let expected: Vec<PathBuf> = paged_files.into_iter().map(|item| item.full_path).collect();
+    let mut paged = Vec::new();
+    loop {
+        let page = index.query(combined.clone()).unwrap();
+        assert_eq!(page.total, expected.len() as u64);
+        if page.entries.is_empty() {
+            break;
+        }
+        assert!(page.entries.len() <= 2);
+        combined.offset += page.entries.len() as u64;
+        paged.extend(page.entries.into_iter().map(|item| item.full_path));
+    }
+    assert_eq!(paged, expected);
+}
+
+#[test]
 fn ascii_case_variant_entries_deduplicate_to_one_row_with_last_display_path() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

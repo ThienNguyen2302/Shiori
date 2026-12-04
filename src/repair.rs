@@ -303,12 +303,12 @@ fn open_indexed_entry(
 ) -> Result<(Index, crate::scanner::Entry), String> {
     let index = Index::open(database_path)
         .map_err(|error| format!("The index could not be opened: {error}"))?;
-    let parent = request
-        .path
-        .parent()
-        .ok_or_else(|| "The requested indexed path has no containing folder.".to_owned())?;
+    if request.path.parent().is_none() {
+        return Err("The requested indexed path has no containing folder.".to_owned());
+    }
     let mut filter = QueryFilter::new(request.mode);
-    filter.parent_folder = Some(parent.to_path_buf());
+    // The recursive range for a file path matches only that file's identity key.
+    filter.parent_folder = Some(request.path.clone());
     filter.limit = LOOKUP_PAGE_SIZE;
 
     loop {

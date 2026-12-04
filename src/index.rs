@@ -11,7 +11,7 @@ use rusqlite::{
 
 use crate::paths::{
     compare_paths, decode_os_string, decode_path, drive_root, encode_os_str, encode_path,
-    is_absolute_path, path_key, PathRelation,
+    is_absolute_path, path_key, path_key_prefix_range, PathRelation,
 };
 use crate::scanner::{Category, Entry, Mode, ScanResult};
 
@@ -219,8 +219,10 @@ impl Index {
         }
 
         if let Some(parent) = filter.parent_folder.as_deref() {
-            clauses.push("parent_path = ?".to_owned());
-            values.push(Value::Blob(path_key(parent)));
+            let (lower, upper) = path_key_prefix_range(parent);
+            clauses.push("path_key >= ? AND path_key < ?".to_owned());
+            values.push(Value::Blob(lower));
+            values.push(Value::Blob(upper));
         }
 
         if let Some((year, month)) = filter.modified_month {
