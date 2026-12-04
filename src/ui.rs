@@ -1,8 +1,13 @@
+use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 
+use crate::admin::{is_uac_cancelled, relaunch_as_admin};
+use crate::folder_tree::{build_folder_tree, FolderTreeNode};
+use crate::format::{format_modified, format_size};
 use crate::index::{Index, QueryFilter, QueryPage};
 use crate::paths::{available_drive_roots, path_key};
 use crate::repair::{spawn_repair, RepairAction, RepairOutcome, RepairRequest};
@@ -13,6 +18,8 @@ use crate::scanner::{
 const PAGE_SIZE: u32 = 100;
 const MAX_MESSAGES_PER_FRAME: usize = 256;
 const MAX_VISIBLE_WARNINGS: usize = 24;
+const TREE_INDENT: f32 = 16.0;
+const ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(190, 45, 45);
 const CONSENT_COPY: &str = "Shiori indexes file metadata locally on this device only. \
 It never uploads files or index data. It does not move, modify, copy, or delete your \
 original files; indexed originals remain unchanged.";
@@ -20,6 +27,38 @@ original files; indexed originals remain unchanged.";
 pub enum StartupState {
     Ready(PathBuf),
     Failed(String),
+}
+
+/// Privilege level of the running process, detected once at startup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AdminStatus {
+    Elevated,
+    Standard,
+    Unknown(String),
+}
+
+impl AdminStatus {
+    pub fn from_detection(detected: io::Result<bool>) -> Self {
+        match detected {
+            Ok(true) => Self::Elevated,
+            Ok(false) => Self::Standard,
+            Err(error) => Self::Unknown(error.to_string()),
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Elevated => "Administrator",
+            Self::Standard => "Standard user",
+            Self::Unknown(_) => "Privilege unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResultsView {
+    FolderTree,
+    FlatList,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,6 +91,7 @@ enum ApplicationEffect {
     StartScan(ScanRequest),
     StartRepair(RepairRequest),
     CancelWorker,
+    RelaunchAdmin,
 }
 
 #[derive(Clone, Debug)]
@@ -82,7 +122,16 @@ enum ApplicationAction {
     RequestFullRescan,
     RequestFolderRescan,
     OpenSelectedFile,
+    OpenSelectedWith,
     OpenSelectedFolder,
+    OpenFilterFolder,
+    SelectTreeFolder(PathBuf),
+    ToggleTreeFolder(PathBuf),
+    SetResultsView(ResultsView),
+    RequestAdminRelaunch,
+    AdminRelaunchSucceeded,
+    AdminRelaunchCancelled,
+    AdminRelaunchFailed(String),
     RequestCancellation,
     ScanEvent(ScanEvent),
     RepairOutcome(RepairOutcome),
@@ -117,6 +166,10 @@ struct ApplicationState {
     status_is_error: bool,
     warning_messages: Vec<String>,
     warning_overflow: usize,
+    results_view: ResultsView,
+    expanded_folders: HashSet<Vec<u8>>,
+    admin_status: AdminStatus,
+    close_after_relaunch: bool,
     effects: Vec<ApplicationEffect>,
 }
 
@@ -158,8 +211,29 @@ impl ApplicationState {
             status_is_error: false,
             warning_messages: Vec::new(),
             warning_overflow: 0,
+            results_view: ResultsView::FolderTree,
+            expanded_folders: HashSet::new(),
+            admin_status: AdminStatus::Standard,
+            close_after_relaunch: false,
             effects: Vec::new(),
         }
+    }
+
+    fn folder_is_expanded(&self, path: &Path) -> bool {
+        self.expanded_folders.contains(&path_key(path))
+    }
+
+    fn toggle_folder_expanded(&mut self, path: &Path) {
+        let key = path_key(path);
+        if !self.expanded_folders.remove(&key) {
+            self.expanded_folders.insert(key);
+        }
+    }
+
+    fn parent_filter_is(&self, path: &Path) -> bool {
+        self.parent_filter
+            .as_deref()
+            .is_some_and(|active| same_path(active, path))
     }
 
     fn requires_setup(&self) -> bool {
@@ -304,6 +378,7 @@ impl ApplicationState {
                 self.active_mode = mode;
                 self.category_filter = None;
                 self.parent_filter = None;
+                self.expanded_folders.clear();
                 self.results.clear();
                 self.total_results = 0;
                 self.invalidate_query();
@@ -429,8 +504,59 @@ impl ApplicationState {
             ApplicationAction::OpenSelectedFile => {
                 self.start_selected_repair(RepairAction::OpenFile);
             }
+            ApplicationAction::OpenSelectedWith => {
+                self.start_selected_repair(RepairAction::OpenWith);
+            }
             ApplicationAction::OpenSelectedFolder => {
                 self.start_selected_repair(RepairAction::OpenContainingFolder);
+            }
+            ApplicationAction::OpenFilterFolder => {
+                if self.requires_setup() || self.is_busy() {
+                    return;
+                }
+                let Some(folder) = self.parent_filter.clone() else {
+                    self.set_status_error("Select a folder in the tree before opening it.");
+                    return;
+                };
+                self.start_repair(RepairRequest::open_folder(self.active_mode, folder));
+            }
+            ApplicationAction::SelectTreeFolder(path) => {
+                if self.parent_filter_is(&path) {
+                    self.toggle_folder_expanded(&path);
+                } else {
+                    self.expanded_folders.insert(path_key(&path));
+                    self.parent_filter = Some(path);
+                    self.invalidate_query();
+                }
+            }
+            ApplicationAction::ToggleTreeFolder(path) => self.toggle_folder_expanded(&path),
+            ApplicationAction::SetResultsView(view) => self.results_view = view,
+            ApplicationAction::RequestAdminRelaunch => {
+                if self.admin_status == AdminStatus::Elevated || self.close_after_relaunch {
+                    return;
+                }
+                if self.is_busy() {
+                    self.set_status_error(
+                        "Wait for the current scan or open action to finish before relaunching.",
+                    );
+                    return;
+                }
+                self.effects.push(ApplicationEffect::RelaunchAdmin);
+                self.set_status("Requesting administrator permission...");
+            }
+            ApplicationAction::AdminRelaunchSucceeded => {
+                self.close_after_relaunch = true;
+                self.set_status("Shiori is restarting as Administrator; this window will close.");
+            }
+            ApplicationAction::AdminRelaunchCancelled => {
+                self.set_status(
+                    "Administrator relaunch was cancelled; Shiori continues without elevation.",
+                );
+            }
+            ApplicationAction::AdminRelaunchFailed(message) => {
+                self.set_status_error(format!(
+                    "Shiori could not relaunch as Administrator: {message}"
+                ));
             }
             ApplicationAction::RequestCancellation => {
                 let Some(job) = self.active_job.as_mut() else {
@@ -690,35 +816,43 @@ pub struct App {
     scan_receiver: Option<Receiver<ScanEvent>>,
     repair_receiver: Option<Receiver<RepairOutcome>>,
     active_cancel: Option<Arc<AtomicBool>>,
+    close_requested: bool,
 }
 
 impl App {
-    pub fn new(startup: StartupState) -> Self {
-        match startup {
+    pub fn new(startup: StartupState, admin_status: AdminStatus) -> Self {
+        let mut app = match startup {
             StartupState::Failed(message) => {
                 Self::startup_failed(Some(message), None)
             }
             StartupState::Ready(database_path) => {
                 match load_index_state(&database_path) {
-                    Ok((index, state)) => {
-                        let mut app = Self {
-                            startup_error: None,
-                            database_path: Some(database_path),
-                            index: Some(index),
-                            state,
-                            scan_receiver: None,
-                            repair_receiver: None,
-                            active_cancel: None,
-                        };
-                        app.refresh_query_if_needed();
-                        app
-                    }
+                    Ok((index, state)) => Self {
+                        startup_error: None,
+                        database_path: Some(database_path),
+                        index: Some(index),
+                        state,
+                        scan_receiver: None,
+                        repair_receiver: None,
+                        active_cancel: None,
+                        close_requested: false,
+                    },
                     Err(message) => {
                         Self::startup_failed(Some(message), Some(database_path))
                     }
                 }
             }
+        };
+        if let AdminStatus::Unknown(message) = &admin_status {
+            app.state.set_status_error(format!(
+                "Administrator status could not be detected; Shiori continues normally: {message}"
+            ));
         }
+        app.state.admin_status = admin_status;
+        if app.startup_error.is_none() {
+            app.refresh_query_if_needed();
+        }
+        app
     }
 
     fn startup_failed(message: Option<String>, database_path: Option<PathBuf>) -> Self {
@@ -730,6 +864,7 @@ impl App {
             scan_receiver: None,
             repair_receiver: None,
             active_cancel: None,
+            close_requested: false,
         }
     }
 
@@ -776,6 +911,18 @@ impl App {
                     if let Some(cancel) = self.active_cancel.as_ref() {
                         cancel.store(true, Ordering::SeqCst);
                     }
+                }
+                ApplicationEffect::RelaunchAdmin => {
+                    let follow_up = match relaunch_as_admin() {
+                        Ok(()) => ApplicationAction::AdminRelaunchSucceeded,
+                        Err(error) if is_uac_cancelled(&error) => {
+                            ApplicationAction::AdminRelaunchCancelled
+                        }
+                        Err(error) => ApplicationAction::AdminRelaunchFailed(error.to_string()),
+                    };
+                    self.state.reduce(follow_up);
+                    let follow_up_effects = std::mem::take(&mut self.state.effects);
+                    self.execute_effects(follow_up_effects);
                 }
             }
         }
@@ -997,56 +1144,124 @@ fn set_path_membership(paths: &mut Vec<PathBuf>, path: PathBuf, selected: bool) 
     }
 }
 
-fn draw_mode_selector(
+fn draw_top_bar(
     ui: &mut egui::Ui,
     state: &ApplicationState,
+    show_modes: bool,
     actions: &mut Vec<ApplicationAction>,
 ) {
     ui.horizontal(|ui| {
-        ui.label("Mode");
-        if ui
-            .selectable_label(state.active_mode == Mode::Media, "Media")
-            .clicked()
-        {
-            actions.push(ApplicationAction::SwitchMode(Mode::Media));
+        ui.heading("Shiori");
+        if show_modes {
+            ui.separator();
+            for mode in [Mode::Media, Mode::Docs] {
+                if ui
+                    .selectable_label(state.active_mode == mode, mode_label(mode))
+                    .clicked()
+                {
+                    actions.push(ApplicationAction::SwitchMode(mode));
+                }
+            }
         }
-        if ui
-            .selectable_label(state.active_mode == Mode::Docs, "Docs")
-            .clicked()
-        {
-            actions.push(ApplicationAction::SwitchMode(Mode::Docs));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if state.admin_status != AdminStatus::Elevated
+                && ui
+                    .add_enabled(
+                        !state.is_busy() && !state.close_after_relaunch,
+                        egui::Button::new("Relaunch as Administrator"),
+                    )
+                    .on_hover_text("Restart Shiori with Administrator rights through UAC.")
+                    .clicked()
+            {
+                actions.push(ApplicationAction::RequestAdminRelaunch);
+            }
+            draw_admin_status(ui, &state.admin_status);
+        });
+    });
+}
+
+fn draw_admin_status(ui: &mut egui::Ui, status: &AdminStatus) {
+    match status {
+        AdminStatus::Elevated => {
+            ui.colored_label(egui::Color32::from_rgb(40, 140, 70), status.label());
+        }
+        AdminStatus::Standard => {
+            ui.label(status.label());
+        }
+        AdminStatus::Unknown(message) => {
+            ui.colored_label(ERROR_COLOR, status.label())
+                .on_hover_text(message.as_str());
+        }
+    }
+}
+
+fn draw_status_bar(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    show_message: bool,
+    show_results: bool,
+) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.label(state.admin_status.label());
+        if show_results {
+            ui.separator();
+            ui.label(page_summary(state));
+        }
+        ui.separator();
+        ui.label(match &state.active_job {
+            Some(ActiveJob::Scan { .. }) => "Scanning",
+            Some(ActiveJob::Repair { .. }) => "Opening",
+            None => "Idle",
+        });
+        if show_message {
+            ui.separator();
+            let text = egui::RichText::new(state.status_message.as_str());
+            let text = if state.status_is_error {
+                text.color(ERROR_COLOR)
+            } else {
+                text
+            };
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(text).truncate())
+                    .on_hover_text(state.status_message.as_str());
+            });
         }
     });
 }
 
-fn draw_status(ui: &mut egui::Ui, state: &ApplicationState) {
-    if state.status_is_error {
-        ui.colored_label(
-            egui::Color32::from_rgb(190, 45, 45),
-            state.status_message.as_str(),
-        );
+fn page_summary(state: &ApplicationState) -> String {
+    let (current, last) = if state.total_results == 0 {
+        (0, 0)
     } else {
-        ui.label(state.status_message.as_str());
+        (state.page_index + 1, state.last_page_index() + 1)
+    };
+    format!(
+        "{} result(s) | page {current} of {last}",
+        state.total_results
+    )
+}
+
+fn draw_warnings(ui: &mut egui::Ui, state: &ApplicationState) {
+    if state.warning_messages.is_empty() {
+        return;
     }
-    if !state.warning_messages.is_empty() {
-        ui.collapsing(
-            format!(
-                "Warnings ({})",
-                state.warning_messages.len() + state.warning_overflow
-            ),
-            |ui| {
-                for warning in &state.warning_messages {
-                    ui.label(warning.as_str());
-                }
-                if state.warning_overflow > 0 {
-                    ui.label(format!(
-                        "…and {} additional warning(s).",
-                        state.warning_overflow
-                    ));
-                }
-            },
-        );
-    }
+    ui.collapsing(
+        format!(
+            "Warnings ({})",
+            state.warning_messages.len() + state.warning_overflow
+        ),
+        |ui| {
+            for warning in &state.warning_messages {
+                ui.label(warning.as_str());
+            }
+            if state.warning_overflow > 0 {
+                ui.label(format!(
+                    "…and {} additional warning(s).",
+                    state.warning_overflow
+                ));
+            }
+        },
+    );
 }
 
 fn draw_setup(
@@ -1057,9 +1272,8 @@ fn draw_setup(
     ui.heading("First-run setup");
     ui.label(CONSENT_COPY);
     ui.separator();
-    draw_mode_selector(ui, state, actions);
     ui.label(format!(
-        "The first scan will index only {} files.",
+        "The first scan will index only {} files. Use the mode switch in the top bar to change it.",
         mode_label(state.active_mode)
     ));
 
@@ -1076,10 +1290,7 @@ fn draw_setup(
 
     ui.heading("Select drives");
     if state.available_drives.is_empty() {
-        ui.colored_label(
-            egui::Color32::from_rgb(190, 45, 45),
-            "No drive roots are currently available.",
-        );
+        ui.colored_label(ERROR_COLOR, "No drive roots are currently available.");
     } else {
         for drive in &state.available_drives {
             let mut selected = state.draft_drive_selected(drive);
@@ -1110,8 +1321,6 @@ fn draw_setup(
         actions.push(ApplicationAction::ConfirmSetup);
     }
     ui.label("Consent and drive choices are persisted only after this confirmation.");
-    ui.separator();
-    draw_status(ui, state);
 }
 
 fn draw_main(
@@ -1119,24 +1328,17 @@ fn draw_main(
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    draw_mode_selector(ui, state, actions);
-    ui.label(if state.mode_scanned(state.active_mode) {
-        format!("{} mode has been scanned.", mode_label(state.active_mode))
-    } else {
-        format!(
-            "{} mode has not been scanned. Run an explicit full rescan to index it.",
-            mode_label(state.active_mode)
-        )
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        draw_filter_controls(ui, state, actions);
+        ui.separator();
+        draw_scan_controls(ui, state, actions);
     });
+    draw_warnings(ui, state);
+    ui.add_space(4.0);
+    draw_results_toolbar(ui, state, actions);
     ui.separator();
-
-    draw_drive_selection(ui, state, actions);
-    draw_filter_controls(ui, state, actions);
-    draw_worker_controls(ui, state, actions);
-    draw_result_actions(ui, state, actions);
-    draw_result_page(ui, state, actions);
-    ui.separator();
-    draw_status(ui, state);
+    draw_results(ui, state, actions);
 }
 
 fn draw_drive_selection(
@@ -1186,9 +1388,8 @@ fn draw_filter_controls(
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    ui.heading("Search and filters");
     let mut search = state.search.clone();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Search");
         if ui
             .add(
@@ -1200,9 +1401,8 @@ fn draw_filter_controls(
         {
             actions.push(ApplicationAction::SetSearch(search));
         }
-    });
 
-    ui.horizontal(|ui| {
+        ui.separator();
         ui.label("Category");
         if ui
             .selectable_label(state.category_filter.is_none(), "All")
@@ -1227,7 +1427,9 @@ fn draw_filter_controls(
         }
     });
 
-    ui.horizontal(|ui| {
+    let mut year = state.month_year.clone();
+    let mut month = state.month_number.clone();
+    ui.horizontal_wrapped(|ui| {
         ui.label("Drive");
         if ui
             .selectable_label(state.drive_filter.is_none(), "All")
@@ -1247,40 +1449,8 @@ fn draw_filter_controls(
                 actions.push(ApplicationAction::SetDriveFilter(Some(drive)));
             }
         }
-    });
 
-    ui.horizontal(|ui| {
-        ui.label("Parent");
-        ui.label(
-            state
-                .parent_filter
-                .as_deref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "All folders".to_owned()),
-        );
-        if ui
-            .add_enabled(
-                state.selection.is_some(),
-                egui::Button::new("Use selected result's folder"),
-            )
-            .clicked()
-        {
-            if let Some(parent) = state
-                .selection
-                .as_ref()
-                .map(|entry| entry.parent_folder.clone())
-            {
-                actions.push(ApplicationAction::SetParentFilter(Some(parent)));
-            }
-        }
-        if ui.button("Clear parent").clicked() {
-            actions.push(ApplicationAction::SetParentFilter(None));
-        }
-    });
-
-    let mut year = state.month_year.clone();
-    let mut month = state.month_number.clone();
-    ui.horizontal(|ui| {
+        ui.separator();
         ui.label("Modified month");
         let year_changed = ui
             .add(
@@ -1302,15 +1472,95 @@ fn draw_filter_controls(
         }
     });
     if let Some(error) = &state.month_filter_error {
-        ui.colored_label(
-            egui::Color32::from_rgb(190, 45, 45),
-            error.as_str(),
+        ui.colored_label(ERROR_COLOR, error.as_str());
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Folder");
+        ui.label(
+            state
+                .parent_filter
+                .as_deref()
+                .map(|path| format!("{} (and subfolders)", path.display()))
+                .unwrap_or_else(|| "All folders".to_owned()),
         );
-    }
-    if ui.button("Clear all filters").clicked() {
-        actions.push(ApplicationAction::ClearFilters);
-    }
-    ui.separator();
+        if ui
+            .add_enabled(
+                state.selection.is_some(),
+                egui::Button::new("Use selected file's folder"),
+            )
+            .clicked()
+        {
+            if let Some(parent) = state
+                .selection
+                .as_ref()
+                .map(|entry| entry.parent_folder.clone())
+            {
+                actions.push(ApplicationAction::SetParentFilter(Some(parent)));
+            }
+        }
+        if state.parent_filter.is_some() {
+            if ui
+                .add_enabled(!state.is_busy(), egui::Button::new("Open folder in Explorer"))
+                .clicked()
+            {
+                actions.push(ApplicationAction::OpenFilterFolder);
+            }
+            if ui.button("Clear folder").clicked() {
+                actions.push(ApplicationAction::SetParentFilter(None));
+            }
+        }
+        ui.separator();
+        if ui.button("Clear all filters").clicked() {
+            actions.push(ApplicationAction::ClearFilters);
+        }
+    });
+}
+
+fn draw_scan_controls(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                !state.is_busy()
+                    && !state.selected_drives.is_empty()
+                    && !state.drive_selection_changed(),
+                egui::Button::new(format!(
+                    "{} — selected drives",
+                    if state.mode_scanned(state.active_mode) {
+                        "Full rescan"
+                    } else {
+                        "Initial scan"
+                    }
+                )),
+            )
+            .clicked()
+        {
+            actions.push(ApplicationAction::RequestFullRescan);
+        }
+        if ui
+            .add_enabled(
+                state.selection.is_some() && !state.is_busy(),
+                egui::Button::new("Rescan Selected Folder"),
+            )
+            .clicked()
+        {
+            actions.push(ApplicationAction::RequestFolderRescan);
+        }
+        ui.weak(if state.mode_scanned(state.active_mode) {
+            format!("{} mode has been scanned.", mode_label(state.active_mode))
+        } else {
+            format!(
+                "{} mode has not been scanned. Run an explicit scan to index it.",
+                mode_label(state.active_mode)
+            )
+        });
+    });
+    draw_worker_controls(ui, state, actions);
+    draw_drive_selection(ui, state, actions);
 }
 
 fn draw_worker_controls(
@@ -1395,87 +1645,54 @@ fn draw_worker_controls(
     }
 }
 
-fn draw_result_actions(
+fn draw_results_toolbar(
     ui: &mut egui::Ui,
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                !state.is_busy()
-                    && !state.selected_drives.is_empty()
-                    && !state.drive_selection_changed(),
-                egui::Button::new(format!(
-                    "{} — selected drives",
-                    if state.mode_scanned(state.active_mode) {
-                        "Full rescan"
-                    } else {
-                        "Initial scan"
-                    }
-                )),
-            )
-            .clicked()
-        {
-            actions.push(ApplicationAction::RequestFullRescan);
+    ui.horizontal_wrapped(|ui| {
+        for (view, label) in [
+            (ResultsView::FolderTree, "Folder Tree"),
+            (ResultsView::FlatList, "Flat List"),
+        ] {
+            if ui
+                .selectable_label(state.results_view == view, label)
+                .clicked()
+            {
+                actions.push(ApplicationAction::SetResultsView(view));
+            }
         }
+
+        ui.separator();
+        let can_open = state.selection.is_some() && !state.is_busy();
         if ui
-            .add_enabled(
-                state.selection.is_some() && !state.is_busy(),
-                egui::Button::new("Open File"),
-            )
+            .add_enabled(can_open, egui::Button::new("Open"))
+            .on_hover_text("Open with the default app; falls back to Open with… if none is set.")
             .clicked()
         {
             actions.push(ApplicationAction::OpenSelectedFile);
         }
         if ui
-            .add_enabled(
-                state.selection.is_some() && !state.is_busy(),
-                egui::Button::new("Open Folder"),
-            )
+            .add_enabled(can_open, egui::Button::new("Open with…"))
+            .clicked()
+        {
+            actions.push(ApplicationAction::OpenSelectedWith);
+        }
+        if ui
+            .add_enabled(can_open, egui::Button::new("Open containing folder"))
             .clicked()
         {
             actions.push(ApplicationAction::OpenSelectedFolder);
         }
-        if ui
-            .add_enabled(
-                state.selection.is_some() && !state.is_busy(),
-                egui::Button::new("Rescan Selected Folder"),
-            )
-            .clicked()
-        {
-            actions.push(ApplicationAction::RequestFolderRescan);
-        }
-    });
-}
 
-fn draw_result_page(
-    ui: &mut egui::Ui,
-    state: &ApplicationState,
-    actions: &mut Vec<ApplicationAction>,
-) {
-    ui.horizontal(|ui| {
-        ui.label(format!(
-            "{} result(s) — page {} of {} — showing up to {}",
-            state.total_results,
-            if state.total_results == 0 {
-                0
-            } else {
-                state.page_index + 1
-            },
-            if state.total_results == 0 {
-                0
-            } else {
-                state.last_page_index() + 1
-            },
-            PAGE_SIZE
-        ));
+        ui.separator();
         if ui
             .add_enabled(state.page_index > 0, egui::Button::new("Previous"))
             .clicked()
         {
             actions.push(ApplicationAction::PreviousPage);
         }
+        ui.label(page_summary(state));
         if ui
             .add_enabled(
                 state.page_index < state.last_page_index(),
@@ -1486,7 +1703,13 @@ fn draw_result_page(
             actions.push(ApplicationAction::NextPage);
         }
     });
+}
 
+fn draw_results(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
     if state.results.is_empty() {
         ui.label(if state.mode_scanned(state.active_mode) {
             "No indexed results match the current filters."
@@ -1496,62 +1719,208 @@ fn draw_result_page(
         return;
     }
 
-    egui::ScrollArea::vertical()
+    egui::ScrollArea::both()
         .auto_shrink([false, false])
-        .max_height(430.0)
-        .show(ui, |ui| {
-            egui::Grid::new("shiori_result_grid")
-                .striped(true)
-                .num_columns(6)
-                .show(ui, |ui| {
-                    ui.label("File");
-                    ui.label("Category");
-                    ui.label("Extension");
-                    ui.label("Size (bytes)");
-                    ui.label("Modified (Unix seconds)");
-                    ui.label("Parent");
-                    ui.end_row();
-
-                    for entry in &state.results {
-                        let response = ui.selectable_label(
-                            state.result_selected(entry),
-                            entry.file_name.to_string_lossy().into_owned(),
-                        );
-                        if response.clicked() {
-                            actions.push(ApplicationAction::SelectResult(
-                                entry.full_path.clone(),
-                            ));
-                        }
-                        if response.double_clicked() {
-                            actions.push(ApplicationAction::SelectResult(
-                                entry.full_path.clone(),
-                            ));
-                            actions.push(ApplicationAction::OpenSelectedFile);
-                        }
-                        ui.label(category_label(entry.category));
-                        ui.label(entry.extension.as_str());
-                        ui.label(entry.size_bytes.to_string());
-                        ui.label(entry.modified_timestamp.to_string());
-                        ui.label(entry.parent_folder.display().to_string());
-                        ui.end_row();
-                    }
-                });
+        .show(ui, |ui| match state.results_view {
+            ResultsView::FolderTree => draw_folder_tree(ui, state, actions),
+            ResultsView::FlatList => draw_flat_list(ui, state, actions),
         });
+}
+
+fn draw_header_row(ui: &mut egui::Ui, headers: &[&str]) {
+    for header in headers {
+        ui.strong(*header);
+    }
+    ui.end_row();
+}
+
+fn draw_folder_tree(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    let roots = build_folder_tree(&state.results);
+    ui.weak("The tree reflects this filtered page, not every folder on disk.");
+    egui::Grid::new("shiori_folder_tree")
+        .striped(true)
+        .num_columns(4)
+        .show(ui, |ui| {
+            draw_header_row(ui, &["Name", "Size", "Modified", "Type"]);
+            for root in &roots {
+                draw_tree_node(ui, root, 0, state, actions);
+            }
+        });
+}
+
+/// Collapses a chain of folders that contain only one subfolder and no files into one row,
+/// returning the combined label and the deepest folder in the chain.
+fn compact_folder_chain(node: &FolderTreeNode) -> (String, &FolderTreeNode) {
+    let mut label = node.name.to_string_lossy().into_owned();
+    let mut current = node;
+    while current.files.is_empty() && current.folders.len() == 1 {
+        current = &current.folders[0];
+        if !label.ends_with(['\\', '/']) {
+            label.push(std::path::MAIN_SEPARATOR);
+        }
+        label.push_str(&current.name.to_string_lossy());
+    }
+    (label, current)
+}
+
+fn draw_tree_node(
+    ui: &mut egui::Ui,
+    node: &FolderTreeNode,
+    depth: usize,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    let (label, node) = compact_folder_chain(node);
+    let expanded = state.folder_is_expanded(&node.path);
+    ui.horizontal(|ui| {
+        ui.add_space(depth as f32 * TREE_INDENT);
+        if ui
+            .small_button(egui::RichText::new(if expanded { "v" } else { ">" }).monospace())
+            .on_hover_text(if expanded { "Collapse" } else { "Expand" })
+            .clicked()
+        {
+            actions.push(ApplicationAction::ToggleTreeFolder(node.path.clone()));
+        }
+        if ui
+            .selectable_label(
+                state.parent_filter_is(&node.path),
+                egui::RichText::new(label).strong(),
+            )
+            .on_hover_text("Filter results to this folder and its subfolders.")
+            .clicked()
+        {
+            actions.push(ApplicationAction::SelectTreeFolder(node.path.clone()));
+        }
+    });
+    ui.weak(format!("{} file(s) on this page", node.file_count()));
+    ui.label("");
+    ui.label("Folder");
+    ui.end_row();
+
+    if !expanded {
+        return;
+    }
+    for child in &node.folders {
+        draw_tree_node(ui, child, depth + 1, state, actions);
+    }
+    let file_indent = (depth + 1) as f32 * TREE_INDENT + TREE_INDENT;
+    for entry in &node.files {
+        draw_file_name_cell(ui, entry, file_indent, state, actions);
+        draw_metadata_cells(ui, entry);
+        ui.end_row();
+    }
+}
+
+fn draw_flat_list(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    egui::Grid::new("shiori_result_grid")
+        .striped(true)
+        .num_columns(5)
+        .show(ui, |ui| {
+            draw_header_row(ui, &["Name", "Size", "Modified", "Type", "Folder"]);
+            for entry in &state.results {
+                draw_file_name_cell(ui, entry, 0.0, state, actions);
+                draw_metadata_cells(ui, entry);
+                ui.label(entry.parent_folder.display().to_string());
+                ui.end_row();
+            }
+        });
+}
+
+fn draw_file_name_cell(
+    ui: &mut egui::Ui,
+    entry: &Entry,
+    indent: f32,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    ui.horizontal(|ui| {
+        ui.add_space(indent);
+        let response = ui
+            .selectable_label(
+                state.result_selected(entry),
+                entry.file_name.to_string_lossy().into_owned(),
+            )
+            .on_hover_text(entry.full_path.display().to_string());
+        if response.clicked() {
+            actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
+        }
+        if response.double_clicked() {
+            actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
+            actions.push(ApplicationAction::OpenSelectedFile);
+        }
+        response.context_menu(|ui| {
+            let enabled = !state.is_busy();
+            for (label, action) in [
+                ("Open", ApplicationAction::OpenSelectedFile),
+                ("Open with…", ApplicationAction::OpenSelectedWith),
+                ("Open containing folder", ApplicationAction::OpenSelectedFolder),
+            ] {
+                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                    actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
+                    actions.push(action);
+                    ui.close_menu();
+                }
+            }
+        });
+    });
+}
+
+fn draw_metadata_cells(ui: &mut egui::Ui, entry: &Entry) {
+    ui.label(format_size(entry.size_bytes))
+        .on_hover_text(format!("{} bytes", entry.size_bytes));
+    match format_modified(entry.modified_timestamp) {
+        Ok(modified) => {
+            ui.label(modified);
+        }
+        Err(error) => {
+            ui.colored_label(ERROR_COLOR, "Invalid date").on_hover_text(format!(
+                "Unix time {} could not be converted: {error}",
+                entry.modified_timestamp
+            ));
+        }
+    }
+    ui.label(if entry.extension.is_empty() {
+        category_label(entry.category).to_owned()
+    } else {
+        format!(
+            "{} ({})",
+            category_label(entry.category),
+            entry.extension.to_ascii_uppercase()
+        )
+    });
 }
 
 impl eframe::App for App {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_messages(context);
         let mut actions = Vec::new();
+        let started = self.startup_error.is_none();
 
+        egui::TopBottomPanel::top("shiori_top_bar").show(context, |ui| {
+            ui.add_space(4.0);
+            draw_top_bar(ui, &self.state, started, &mut actions);
+            ui.add_space(2.0);
+        });
+        egui::TopBottomPanel::bottom("shiori_status_bar").show(context, |ui| {
+            draw_status_bar(
+                ui,
+                &self.state,
+                started,
+                started && !self.state.requires_setup(),
+            );
+        });
         egui::CentralPanel::default().show(context, |ui| {
-            ui.heading("Shiori");
             if let Some(message) = &self.startup_error {
                 ui.heading("Initialization failed");
-                ui.colored_label(
-                    egui::Color32::from_rgb(190, 45, 45),
-                    message.as_str(),
-                );
+                ui.colored_label(ERROR_COLOR, message.as_str());
                 return;
             }
             if self.state.requires_setup() {
@@ -1564,6 +1933,10 @@ impl eframe::App for App {
         let has_actions = !actions.is_empty();
         for action in actions {
             self.dispatch(action);
+        }
+        if self.state.close_after_relaunch && !self.close_requested {
+            self.close_requested = true;
+            context.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if has_actions || self.state.is_busy() {
             context.request_repaint();
@@ -1579,8 +1952,11 @@ mod tests {
     use crate::repair::{RepairAction, RepairOutcome, RepairRequest};
     use crate::scanner::{Category, Entry, Mode, ScanEvent, ScanResult, ScanScope};
 
+    use crate::folder_tree::build_folder_tree;
+
     use super::{
-        ActiveJob, ApplicationAction, ApplicationEffect, ApplicationState, ScanKind, PAGE_SIZE,
+        compact_folder_chain, ActiveJob, AdminStatus, ApplicationAction, ApplicationEffect,
+        ApplicationState, ResultsView, ScanKind, PAGE_SIZE,
     };
 
     fn drives() -> Vec<PathBuf> {
@@ -1969,5 +2345,150 @@ mod tests {
                 path: selected.full_path,
             })]
         );
+    }
+
+    fn state_with_selected_photo() -> (ApplicationState, Entry) {
+        let mut state = initialized_state(Mode::Media);
+        let selected = entry(r"C:\Photos\Trip\photo.jpg", Mode::Media, Category::Image);
+        state.reduce(ApplicationAction::PageLoaded(QueryPage {
+            entries: vec![selected.clone()],
+            total: PAGE_SIZE as u64 * 2,
+        }));
+        state.reduce(ApplicationAction::SelectResult(selected.full_path.clone()));
+        (state, selected)
+    }
+
+    #[test]
+    fn selecting_a_new_tree_folder_filters_expands_and_resets_the_page() {
+        let (mut state, _) = state_with_selected_photo();
+        state.reduce(ApplicationAction::NextPage);
+        state.query_dirty = false;
+        let folder = PathBuf::from(r"C:\Photos");
+
+        state.reduce(ApplicationAction::SelectTreeFolder(folder.clone()));
+
+        assert_eq!(state.parent_filter, Some(folder.clone()));
+        assert!(state.folder_is_expanded(&folder));
+        assert_eq!(state.page_index, 0);
+        assert!(state.selection.is_none());
+        assert!(state.query_dirty);
+        assert!(state.effects.is_empty());
+    }
+
+    #[test]
+    fn selecting_the_active_tree_folder_only_toggles_its_expansion() {
+        let mut state = initialized_state(Mode::Media);
+        let folder = PathBuf::from(r"C:\Photos");
+        state.reduce(ApplicationAction::SelectTreeFolder(folder.clone()));
+        state.query_dirty = false;
+
+        state.reduce(ApplicationAction::SelectTreeFolder(folder.clone()));
+        assert!(!state.folder_is_expanded(&folder));
+        assert_eq!(state.parent_filter, Some(folder.clone()));
+        assert!(!state.query_dirty);
+
+        state.reduce(ApplicationAction::SelectTreeFolder(folder.clone()));
+        assert!(state.folder_is_expanded(&folder));
+        assert!(!state.query_dirty);
+    }
+
+    #[test]
+    fn tree_arrows_and_view_switches_do_not_change_the_query() {
+        let (mut state, selected) = state_with_selected_photo();
+        state.reduce(ApplicationAction::NextPage);
+        state.query_dirty = false;
+        let folder = PathBuf::from(r"C:\Photos\Trip");
+
+        state.reduce(ApplicationAction::ToggleTreeFolder(folder.clone()));
+        assert!(state.folder_is_expanded(&folder));
+        state.reduce(ApplicationAction::ToggleTreeFolder(folder.clone()));
+        assert!(!state.folder_is_expanded(&folder));
+        state.reduce(ApplicationAction::SetResultsView(ResultsView::FlatList));
+        assert_eq!(state.results_view, ResultsView::FlatList);
+
+        assert!(state.parent_filter.is_none());
+        assert_eq!(state.page_index, 1);
+        assert!(!state.query_dirty);
+        assert_eq!(state.selection, Some(selected));
+        assert!(state.effects.is_empty());
+    }
+
+    #[test]
+    fn open_with_and_filter_folder_actions_start_repair_requests() {
+        let (mut state, selected) = state_with_selected_photo();
+        state.reduce(ApplicationAction::OpenSelectedWith);
+        assert_eq!(
+            state.effects,
+            vec![ApplicationEffect::StartRepair(RepairRequest {
+                action: RepairAction::OpenWith,
+                mode: Mode::Media,
+                path: selected.full_path,
+            })]
+        );
+
+        let mut state = initialized_state(Mode::Media);
+        state.reduce(ApplicationAction::OpenFilterFolder);
+        assert!(state.effects.is_empty());
+        assert!(state.status_is_error);
+
+        let folder = PathBuf::from(r"C:\Photos");
+        state.reduce(ApplicationAction::SetParentFilter(Some(folder.clone())));
+        state.reduce(ApplicationAction::OpenFilterFolder);
+        assert_eq!(
+            state.effects,
+            vec![ApplicationEffect::StartRepair(RepairRequest {
+                action: RepairAction::OpenFolder,
+                mode: Mode::Media,
+                path: folder,
+            })]
+        );
+    }
+
+    #[test]
+    fn admin_relaunch_is_requested_only_when_standard_and_idle() {
+        let mut state = initialized_state(Mode::Media);
+        state.admin_status = AdminStatus::Elevated;
+        state.reduce(ApplicationAction::RequestAdminRelaunch);
+        assert!(state.effects.is_empty());
+
+        state.admin_status = AdminStatus::Standard;
+        state.reduce(ApplicationAction::RequestFullRescan);
+        state.reduce(ApplicationAction::RequestAdminRelaunch);
+        assert!(state.effects.is_empty());
+        assert!(state.status_is_error);
+        state.reduce(ApplicationAction::ScanEvent(ScanEvent::Cancelled));
+
+        state.reduce(ApplicationAction::RequestAdminRelaunch);
+        assert_eq!(state.effects, vec![ApplicationEffect::RelaunchAdmin]);
+    }
+
+    #[test]
+    fn admin_relaunch_outcomes_close_only_after_success() {
+        let mut state = initialized_state(Mode::Media);
+        state.reduce(ApplicationAction::AdminRelaunchCancelled);
+        assert!(!state.close_after_relaunch);
+        assert!(!state.status_is_error);
+
+        state.reduce(ApplicationAction::AdminRelaunchFailed("denied".to_owned()));
+        assert!(!state.close_after_relaunch);
+        assert!(state.status_is_error);
+        assert!(state.status_message.contains("denied"));
+
+        state.reduce(ApplicationAction::AdminRelaunchSucceeded);
+        assert!(state.close_after_relaunch);
+        state.reduce(ApplicationAction::RequestAdminRelaunch);
+        assert!(state.effects.is_empty());
+    }
+
+    #[test]
+    fn compact_folder_chain_merges_single_child_folders_without_files() {
+        let photo = entry(r"C:\Photos\2024\Trip\photo.jpg", Mode::Media, Category::Image);
+        let roots = build_folder_tree(&[photo]);
+        let (label, deepest) = compact_folder_chain(&roots[0]);
+
+        assert_eq!(deepest.path, PathBuf::from(r"C:\Photos\2024\Trip"));
+        assert_eq!(deepest.files.len(), 1);
+        assert!(label.ends_with("Trip"));
+        assert!(label.contains("Photos"));
     }
 }
