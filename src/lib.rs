@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod config;
 pub mod folder_tree;
 pub mod format;
