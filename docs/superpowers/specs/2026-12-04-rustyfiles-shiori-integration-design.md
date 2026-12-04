@@ -91,6 +91,12 @@ Use the existing egui application:
 - Keep status feedback visible for scan state/progress, result count and page,
   privilege state, launch errors, and UAC outcomes.
 
+Replace the old layout rather than retaining its previous structure alongside
+the new one. At narrower window widths, wrap filter and scan controls into
+rows, compact or collapse secondary result columns, and make affected
+controls and results/tree regions scrollable as needed. Controls and their
+actions must remain reachable without clipping or overflowing the window.
+
 Clicking a folder's name selects it as the recursive parent filter and expands
 it, reloading the matching results from page one; clicking the active folder
 name collapses it without clearing the filter. Clicking the expand arrow only
@@ -113,6 +119,31 @@ directly. Cancelling the chooser is not an error. Use focused Windows shell
 APIs and Rusty's shell-action patterns rather than bringing in its full shell
 crate; if a chooser cannot be started, report that failure.
 
+## Drive and folder scan selection
+
+Offer quick **All** and **Custom** scan choices. All scans the available drive
+roots. Custom uses a native Windows folder picker (`pick_folder` or an Explorer
+folder dialog) to choose one drive root or folder as the scan target. Show the
+chosen target, preserve its native path, and persist confirmed selection for
+subsequent scans. Selecting a drive root also aligns it with that drive's
+selection. Cancelling the picker leaves the previous selection and all other
+state unchanged and is not an error; report an actual picker failure.
+
+An explicitly started custom scan recursively scans only the chosen target
+for the active mode. At scan start, set the active drive filter to the target's
+drive and, for a folder, the recursive parent-folder filter to that folder;
+for a drive root, clear the parent-folder filter. Reset pagination to page
+one. Previously indexed matching results may be shown while the scan runs;
+refresh them after a successful commit.
+
+Merge the custom scan into the shared SQLite index. Reconcile confirmed
+deletions only within verified portions of the chosen target and active mode;
+retain entries outside that target and preserve inaccessible, skipped, or
+otherwise unverified entries. Cancellation discards staged scan changes, and
+scan or database failures are reported. Existing consent and explicit-scan
+requirements still apply. This custom target selection supersedes the
+drive-roots-only full-scan selection in the original file-indexer design.
+
 ## Administrator handling
 
 At startup, detect whether the current process has an elevated administrator
@@ -123,7 +154,7 @@ Windows reports that the elevated process was successfully started.
 
 Treat UAC cancellation as a normal, visible status update and keep the current
 instance running. Report other launch errors. A normal non-admin launch
-continues to work, and elevation does not change the selected roots,
+continues to work, and elevation does not change the selected scan scope,
 indexing-consent rules, or per-user database behavior. Use Shiori's existing
 `windows-sys` dependency with only the required feature additions; do not
 import RustyFiles' Windows crate.
@@ -155,10 +186,17 @@ Add targeted coverage for:
   launch errors, and chooser cancellation.
 - Administrator detection/relaunch handling, including successful launch,
   UAC cancellation, and other failures where the test environment permits.
+- Custom root and folder selection, picker cancellation and failure, immediate
+  target filtering and pagination reset, and preservation of other indexed
+  scopes while confirmed deletions in the verified target are reconciled.
+- Responsive layout at narrow widths: wrapping controls, accessible collapsed
+  columns, and scrolling without clipped or unreachable actions. Manually
+  exercise resizing and the native folder picker on Windows.
 
 Keep and run Shiori's existing scanner, index, classification, repair, and UI
 tests. Update `README.md` to document the new layout, recursive parent-folder
-filter behavior, open actions, and administrator relaunch.
+filter behavior, scan target choices and picker, open actions, and
+administrator relaunch.
 
 ## Non-goals
 
@@ -166,4 +204,4 @@ filter behavior, open actions, and administrator relaunch.
 - Importing RustyFiles' GPUI application, crates, whole-root index, watcher
   service, previews, archive handling, or general file-management features.
 - Indexing automatically, enumerating folders solely to populate the tree, or
-  changing indexing consent, scan scope, or repair guarantees.
+  changing indexing consent or repair guarantees.
