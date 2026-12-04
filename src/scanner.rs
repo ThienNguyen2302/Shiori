@@ -81,7 +81,10 @@ pub struct ScanResult {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ScanEvent {
-    Progress { count: u64, directory: PathBuf },
+    Progress {
+        count: u64,
+        directory: PathBuf,
+    },
     Finished(ScanResult),
     Cancelled,
     Failed(String),
@@ -162,9 +165,7 @@ struct Shared {
 }
 
 fn lock_shared(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
-    shared
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub fn spawn_scan(
@@ -308,12 +309,12 @@ pub fn execute_scan(
             ScanScope::Direct(path) => (path.as_path(), false),
         };
         if !root.is_absolute() {
-            return ScanEvent::Failed(format!("scan root must be absolute: {}", root.display()));
+            return ScanEvent::Failed(format!(
+                "scan root must be absolute: {}",
+                root.display()
+            ));
         }
-        if root
-            .components()
-            .any(|part| matches!(part, Component::ParentDir))
-        {
+        if root.components().any(|part| matches!(part, Component::ParentDir)) {
             let mut state = lock_shared(&shared);
             state.unverified.push(root.to_path_buf());
             state
@@ -487,9 +488,7 @@ pub fn execute_scan(
             let item = match item {
                 Ok(item) => item,
                 Err(error) => {
-                    let path = error
-                        .path()
-                        .map_or_else(|| root.to_path_buf(), Path::to_path_buf);
+                    let path = error.path().map_or_else(|| root.to_path_buf(), Path::to_path_buf);
                     let mut state = lock_shared(&shared);
                     state.warnings.push(format!("{}: {error}", path.display()));
                     state.unverified.push(path);
@@ -505,7 +504,7 @@ pub fn execute_scan(
             };
             last_directory = Some(current_directory.clone());
             if last_progress_count == 0
-                || count.is_multiple_of(PROGRESS_ENTRY_INTERVAL)
+                || count % PROGRESS_ENTRY_INTERVAL == 0
                 || boundary.progress_interval_elapsed(last_progress.elapsed())
             {
                 progress(count, &current_directory);
@@ -517,7 +516,9 @@ pub fn execute_scan(
             }
             if let Some(error) = item.read_children_error.as_ref() {
                 let mut state = lock_shared(&shared);
-                state.warnings.push(format!("{}: {error}", path.display()));
+                state
+                    .warnings
+                    .push(format!("{}: {error}", path.display()));
                 state.unverified.push(path.clone());
             }
             if item.depth() == 0 && !item.file_type().is_dir() {
@@ -526,9 +527,7 @@ pub fn execute_scan(
             if !item.file_type().is_file() {
                 continue;
             }
-            let Some(extension) = path
-                .extension()
-                .map(|value| value.to_string_lossy().into_owned())
+            let Some(extension) = path.extension().map(|value| value.to_string_lossy().into_owned())
             else {
                 continue;
             };
@@ -544,10 +543,7 @@ pub fn execute_scan(
             match read_file_facts(boundary.as_ref(), &path) {
                 Ok((size_bytes, modified_timestamp)) => entries.push(Entry {
                     full_path: path.clone(),
-                    file_name: path
-                        .file_name()
-                        .map(OsStr::to_os_string)
-                        .unwrap_or_default(),
+                    file_name: path.file_name().map(OsStr::to_os_string).unwrap_or_default(),
                     extension,
                     parent_folder: path.parent().map(Path::to_path_buf).unwrap_or_default(),
                     drive: drive_root(&path),
@@ -558,7 +554,9 @@ pub fn execute_scan(
                 }),
                 Err(error) => {
                     let mut state = lock_shared(&shared);
-                    state.warnings.push(format!("{}: {error}", path.display()));
+                    state
+                        .warnings
+                        .push(format!("{}: {error}", path.display()));
                     state.unverified.push(path);
                 }
             }
@@ -576,7 +574,10 @@ pub fn execute_scan(
 
     let state = std::mem::take(&mut *lock_shared(&shared));
     let unverified = dedupe_paths(state.unverified);
-    let unverified_keys: HashSet<Vec<u8>> = unverified.iter().map(|path| path_key(path)).collect();
+    let unverified_keys: HashSet<Vec<u8>> = unverified
+        .iter()
+        .map(|path| path_key(path))
+        .collect();
     let verified_directories = dedupe_paths(state.verified)
         .into_iter()
         .filter(|path| !unverified_keys.contains(&path_key(path)))

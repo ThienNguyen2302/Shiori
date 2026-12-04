@@ -9,8 +9,8 @@ use std::time::Duration;
 use shiori::index::{Index, QueryFilter};
 use shiori::paths::{compare_paths, drive_root, path_key, PathRelation};
 use shiori::repair::{
-    execute_repair, PathKind, RepairAction, RepairDependencies, RepairFileSystem, RepairLauncher,
-    RepairOutcome, RepairRequest, RepairScanner,
+    execute_repair, PathKind, RepairAction, RepairDependencies, RepairFileSystem,
+    RepairLauncher, RepairOutcome, RepairRequest, RepairScanner,
 };
 use shiori::scanner::{
     spawn_scan_with_boundary, Category, Entry, Mode, ScanBoundary, ScanEvent, ScanRequest,
@@ -67,7 +67,9 @@ impl RepairFileSystem for StubFileSystem {
             .unwrap_or_else(|| panic!("unexpected metadata request for {}", path.display()))
         {
             MetadataResponse::Kind(kind) => Ok(kind),
-            MetadataResponse::Error(kind) => Err(io::Error::new(kind, "injected filesystem error")),
+            MetadataResponse::Error(kind) => {
+                Err(io::Error::new(kind, "injected filesystem error"))
+            }
         }
     }
 }
@@ -275,7 +277,10 @@ fn existing_file_launches_the_indexed_lossless_path_exactly_once() {
     let database = directory.path().join("index.sqlite");
     let original_parent = directory.path().join("Photos");
     let original = original_parent.join("Original.JPG");
-    let requested = directory.path().join("PHOTOS").join("original.jpg");
+    let requested = directory
+        .path()
+        .join("PHOTOS")
+        .join("original.jpg");
     let mut index = Index::open(&database).unwrap();
     seed(
         &mut index,
@@ -346,10 +351,7 @@ fn missing_file_with_existing_parent_refreshes_only_direct_active_mode_entries()
     drop(index);
 
     let filesystem = Arc::new(StubFileSystem::with(vec![
-        (
-            stale.clone(),
-            MetadataResponse::Error(io::ErrorKind::NotFound),
-        ),
+        (stale.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
         (parent.clone(), MetadataResponse::Kind(PathKind::Directory)),
     ]));
     let launcher = Arc::new(RecordingLauncher::default());
@@ -372,7 +374,8 @@ fn missing_file_with_existing_parent_refreshes_only_direct_active_mode_entries()
 
     match outcome {
         RepairOutcome::ParentRefreshed {
-            parent: refreshed, ..
+            parent: refreshed,
+            ..
         } => assert_eq!(refreshed, parent.clone()),
         other => panic!("expected ParentRefreshed, got {other:?}"),
     }
@@ -389,7 +392,10 @@ fn missing_file_with_existing_parent_refreshes_only_direct_active_mode_entries()
         indexed_paths(&index, Mode::Media),
         sorted(vec![fresh, nested])
     );
-    assert_eq!(indexed_paths(&index, Mode::Docs), vec![document]);
+    assert_eq!(
+        indexed_paths(&index, Mode::Docs),
+        vec![document]
+    );
 }
 
 #[test]
@@ -412,10 +418,7 @@ fn out_of_scope_unverified_scan_result_preserves_the_index() {
     drop(index);
 
     let filesystem = Arc::new(StubFileSystem::with(vec![
-        (
-            stale.clone(),
-            MetadataResponse::Error(io::ErrorKind::NotFound),
-        ),
+        (stale.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
         (parent.clone(), MetadataResponse::Kind(PathKind::Directory)),
     ]));
     let launcher = Arc::new(RecordingLauncher::default());
@@ -461,10 +464,7 @@ fn entry_overlapping_an_unverified_path_preserves_the_index() {
     drop(index);
 
     let filesystem = Arc::new(StubFileSystem::with(vec![
-        (
-            stale.clone(),
-            MetadataResponse::Error(io::ErrorKind::NotFound),
-        ),
+        (stale.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
         (parent.clone(), MetadataResponse::Kind(PathKind::Directory)),
     ]));
     let launcher = Arc::new(RecordingLauncher::default());
@@ -511,10 +511,7 @@ fn repair_holds_the_scan_gate_while_the_injected_scanner_runs() {
     drop(index);
 
     let filesystem = Arc::new(StubFileSystem::with(vec![
-        (
-            stale.clone(),
-            MetadataResponse::Error(io::ErrorKind::NotFound),
-        ),
+        (stale.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
         (parent.clone(), MetadataResponse::Kind(PathKind::Directory)),
     ]));
     let launcher = Arc::new(RecordingLauncher::default());
@@ -613,10 +610,7 @@ fn verified_missing_parent_removes_its_subtree_in_both_modes_only() {
 
     let ancestor_chain = missing_parent_ancestor_chain(&missing_parent);
     let mut responses = vec![
-        (
-            selected.clone(),
-            MetadataResponse::Error(io::ErrorKind::NotFound),
-        ),
+        (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
         (
             missing_parent.clone(),
             MetadataResponse::Error(io::ErrorKind::NotFound),
@@ -653,7 +647,10 @@ fn verified_missing_parent_removes_its_subtree_in_both_modes_only() {
     expected_calls.push(missing_parent);
     assert_eq!(filesystem.calls(), expected_calls);
     let index = Index::open(&database).unwrap();
-    assert_eq!(indexed_paths(&index, Mode::Media), vec![adjacent_file]);
+    assert_eq!(
+        indexed_paths(&index, Mode::Media),
+        vec![adjacent_file]
+    );
     assert!(indexed_paths(&index, Mode::Docs).is_empty());
 }
 
@@ -684,10 +681,7 @@ fn inaccessible_parent_preserves_all_entries_and_returns_a_failure() {
     drop(index);
 
     let filesystem = Arc::new(StubFileSystem::with(vec![
-        (
-            selected.clone(),
-            MetadataResponse::Error(io::ErrorKind::NotFound),
-        ),
+        (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
         (
             parent.clone(),
             MetadataResponse::Error(io::ErrorKind::PermissionDenied),
@@ -706,7 +700,10 @@ fn inaccessible_parent_preserves_all_entries_and_returns_a_failure() {
     );
 
     assert_failure_mentions(&outcome, "parent");
-    assert_eq!(filesystem.calls(), vec![selected.clone(), parent]);
+    assert_eq!(
+        filesystem.calls(),
+        vec![selected.clone(), parent]
+    );
     assert!(launcher.calls().is_empty());
     assert!(scanner.requests().is_empty());
     let index = Index::open(&database).unwrap();
@@ -734,10 +731,7 @@ fn disconnected_drive_preserves_all_entries_and_returns_a_failure() {
     let drive = drive_root(&missing_parent);
     let ancestor_chain = missing_parent_ancestor_chain(&missing_parent);
     let mut responses = vec![
-        (
-            selected.clone(),
-            MetadataResponse::Error(io::ErrorKind::NotFound),
-        ),
+        (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
         (
             missing_parent.clone(),
             MetadataResponse::Error(io::ErrorKind::NotFound),
@@ -762,11 +756,14 @@ fn disconnected_drive_preserves_all_entries_and_returns_a_failure() {
     );
 
     assert_failure_mentions(&outcome, "drive");
-    assert_eq!(filesystem.calls(), {
-        let mut expected = vec![selected.clone(), missing_parent];
-        expected.extend(ancestor_chain);
-        expected
-    });
+    assert_eq!(
+        filesystem.calls(),
+        {
+            let mut expected = vec![selected, missing_parent];
+            expected.extend(ancestor_chain);
+            expected
+        }
+    );
     assert!(launcher.calls().is_empty());
     assert!(scanner.requests().is_empty());
     let index = Index::open(&database).unwrap();
@@ -791,19 +788,13 @@ fn intermediate_reparse_ancestor_preserves_the_missing_subtree() {
                 entry(&selected, Mode::Media, Category::Image),
                 entry(&sibling, Mode::Media, Category::Image),
             ],
-            vec![
-                missing_parent.clone(),
-                sibling.parent().unwrap().to_path_buf(),
-            ],
+            vec![missing_parent.clone(), sibling.parent().unwrap().to_path_buf()],
         ),
     );
     drop(index);
 
     let filesystem = Arc::new(StubFileSystem::with(vec![
-        (
-            selected.clone(),
-            MetadataResponse::Error(io::ErrorKind::NotFound),
-        ),
+        (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
         (
             missing_parent.clone(),
             MetadataResponse::Error(io::ErrorKind::NotFound),
@@ -858,10 +849,7 @@ fn replaced_parent_link_or_reparse_point_is_not_treated_as_missing() {
     drop(index);
 
     let filesystem = Arc::new(StubFileSystem::with(vec![
-        (
-            selected.clone(),
-            MetadataResponse::Error(io::ErrorKind::NotFound),
-        ),
+        (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
         (parent.clone(), MetadataResponse::Kind(PathKind::Other)),
     ]));
     let launcher = Arc::new(RecordingLauncher::default());
@@ -905,18 +893,14 @@ fn cancellation_observed_after_drive_verification_preserves_the_subtree() {
     let ancestor_chain = missing_parent_ancestor_chain(&parent);
     let cancel = Arc::new(AtomicBool::new(false));
     let mut responses = vec![
-        (
-            selected.clone(),
-            MetadataResponse::Error(io::ErrorKind::NotFound),
-        ),
-        (
-            parent.clone(),
-            MetadataResponse::Error(io::ErrorKind::NotFound),
-        ),
+        (selected.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+        (parent.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
     ];
     responses.extend(directory_responses(&ancestor_chain));
-    let filesystem =
-        Arc::new(StubFileSystem::with(responses).cancel_when_metadata(&drive, Arc::clone(&cancel)));
+    let filesystem = Arc::new(
+        StubFileSystem::with(responses)
+        .cancel_when_metadata(&drive, Arc::clone(&cancel)),
+    );
     let launcher = Arc::new(RecordingLauncher::default());
     let scanner = Arc::new(RecordingScanner::unused());
     let outcome = execute_repair(
@@ -1094,9 +1078,7 @@ fn directory_responses(paths: &[PathBuf]) -> Vec<(PathBuf, MetadataResponse)> {
 fn assert_failure_mentions(outcome: &RepairOutcome, expected: &str) {
     match outcome {
         RepairOutcome::Failed { message, .. } => assert!(
-            message
-                .to_ascii_lowercase()
-                .contains(&expected.to_ascii_lowercase()),
+            message.to_ascii_lowercase().contains(&expected.to_ascii_lowercase()),
             "expected failure mentioning {expected:?}, got {message:?}"
         ),
         other => panic!("expected Failed, got {other:?}"),

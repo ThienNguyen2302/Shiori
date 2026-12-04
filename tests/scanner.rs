@@ -75,15 +75,8 @@ impl VisitBarrier {
 
 impl ScanBoundary for TestBoundary {
     fn child_directory_allowed(&self, directory: &Path) -> io::Result<()> {
-        if self
-            .denied_directories
-            .iter()
-            .any(|denied| denied == directory)
-        {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "access denied",
-            ))
+        if self.denied_directories.iter().any(|denied| denied == directory) {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "access denied"))
         } else {
             Ok(())
         }
@@ -91,20 +84,14 @@ impl ScanBoundary for TestBoundary {
 
     fn file_metadata(&self, path: &Path) -> io::Result<fs::Metadata> {
         if self.failing_files.iter().any(|failing| failing == path) {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "metadata denied",
-            ))
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "metadata denied"))
         } else {
             fs::metadata(path)
         }
     }
 
     fn drive_available(&self, drive: &Path) -> bool {
-        !self
-            .unavailable_drives
-            .iter()
-            .any(|unavailable| unavailable == drive)
+        !self.unavailable_drives.iter().any(|unavailable| unavailable == drive)
     }
 
     fn directory_visited(&self, directory: &Path) {
@@ -204,25 +191,14 @@ fn sorted(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 fn entry_paths(result: &ScanResult) -> Vec<PathBuf> {
-    sorted(
-        result
-            .entries
-            .iter()
-            .map(|entry| entry.full_path.clone())
-            .collect(),
-    )
+    sorted(result.entries.iter().map(|entry| entry.full_path.clone()).collect())
 }
 
 fn index_paths(index: &Index, mode: Mode) -> Vec<PathBuf> {
     let mut filter = QueryFilter::new(mode);
     filter.limit = 1000;
     let page = index.query(filter).unwrap();
-    sorted(
-        page.entries
-            .into_iter()
-            .map(|entry| entry.full_path)
-            .collect(),
-    )
+    sorted(page.entries.into_iter().map(|entry| entry.full_path).collect())
 }
 
 #[test]
@@ -256,12 +232,7 @@ fn recursive_scans_return_only_their_mode_and_skip_excluded_directories() {
     );
     assert_eq!(
         sorted(media.unverified_paths.clone()),
-        sorted(
-            EXCLUDED_DIRECTORIES
-                .iter()
-                .map(|name| root.join(name))
-                .collect()
-        )
+        sorted(EXCLUDED_DIRECTORIES.iter().map(|name| root.join(name)).collect())
     );
     assert!(media.warnings.is_empty());
     for name in EXCLUDED_DIRECTORIES {
@@ -417,7 +388,8 @@ fn create_directory_link(target: &Path, link: &Path) -> bool {
         .status()
         .map(|status| status.success())
         .unwrap_or(false);
-    (junction && link.exists()) || std::os::windows::fs::symlink_dir(target, link).is_ok()
+    (junction && link.exists())
+        || std::os::windows::fs::symlink_dir(target, link).is_ok()
 }
 
 #[cfg(unix)]
@@ -486,10 +458,7 @@ fn inaccessible_directory_keeps_indexed_entries_and_warns() {
     index.reconcile(partial).unwrap();
     assert_eq!(
         index_paths(&index, Mode::Media),
-        sorted(vec![
-            root.join("a.jpg"),
-            root.join("locked").join("secret.jpg")
-        ])
+        sorted(vec![root.join("a.jpg"), root.join("locked").join("secret.jpg")])
     );
 }
 
@@ -746,9 +715,7 @@ fn spawned_scans_wait_at_the_global_gate() {
         Arc::new(AtomicBool::new(false)),
         Arc::new(first_boundary),
     );
-    entered_receiver
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap();
+    entered_receiver.recv_timeout(Duration::from_secs(5)).unwrap();
 
     let second = spawn_scan_with_boundary(
         media_request(vec![ScanScope::Recursive(second_root.clone())]),
