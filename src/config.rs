@@ -12,7 +12,10 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DirectoryUnavailable => {
-                write!(formatter, "Unable to determine Shiori's per-user data directory.")
+                write!(
+                    formatter,
+                    "Unable to determine Shiori's per-user data directory."
+                )
             }
             Self::CreateDirectory { path, source } => write!(
                 formatter,

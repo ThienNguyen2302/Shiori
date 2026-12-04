@@ -21,18 +21,12 @@ const DEFAULT_PAGE_SIZE: u32 = 100;
 #[derive(Debug)]
 pub enum IndexError {
     Sqlite(rusqlite::Error),
-    Io {
-        path: PathBuf,
-        source: io::Error,
-    },
+    Io { path: PathBuf, source: io::Error },
     UnsupportedSchema(i64),
     InvalidPathEncoding,
     InvalidSettings(&'static str),
     InvalidScanResult(&'static str),
-    InvalidMonth {
-        year: i32,
-        month: u32,
-    },
+    InvalidMonth { year: i32, month: u32 },
     OffsetTooLarge,
     ClockBeforeEpoch,
     RelativeSubtree(PathBuf),
@@ -49,13 +43,19 @@ impl fmt::Display for IndexError {
                 path.display()
             ),
             Self::UnsupportedSchema(version) => {
-                write!(formatter, "Unsupported index database schema version {version}.")
+                write!(
+                    formatter,
+                    "Unsupported index database schema version {version}."
+                )
             }
             Self::InvalidPathEncoding => {
                 formatter.write_str("The database contains path data that cannot be decoded.")
             }
             Self::InvalidSettings(message) => {
-                write!(formatter, "The database contains invalid settings: {message}")
+                write!(
+                    formatter,
+                    "The database contains invalid settings: {message}"
+                )
             }
             Self::InvalidScanResult(message) => {
                 write!(formatter, "The scan result is invalid: {message}")
@@ -73,7 +73,10 @@ impl fmt::Display for IndexError {
                 path.display()
             ),
             Self::UnverifiedRemoval(message) => {
-                write!(formatter, "The missing-subtree removal was refused: {message}.")
+                write!(
+                    formatter,
+                    "The missing-subtree removal was refused: {message}."
+                )
             }
         }
     }
@@ -173,7 +176,10 @@ pub struct Index {
 impl Index {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, IndexError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(parent).map_err(|source| IndexError::Io {
                 path: parent.to_path_buf(),
                 source,
@@ -225,20 +231,19 @@ impl Index {
 
         if let Some((year, month)) = filter.modified_month {
             clauses.push(
-                "strftime('%Y-%m', modified_timestamp, 'unixepoch', 'localtime') = ?"
-                    .to_owned(),
+                "strftime('%Y-%m', modified_timestamp, 'unixepoch', 'localtime') = ?".to_owned(),
             );
             values.push(Value::Text(format!("{year:04}-{month:02}")));
         }
 
-        let transaction = Transaction::new_unchecked(
-            &self.connection,
-            TransactionBehavior::Deferred,
-        )?;
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)?;
         let predicate = clauses.join(" AND ");
         let count_sql = format!("SELECT COUNT(*) FROM entries WHERE {predicate}");
-        let total: i64 = transaction
-            .query_row(&count_sql, params_from_iter(values.iter()), |row| row.get(0))?;
+        let total: i64 =
+            transaction.query_row(&count_sql, params_from_iter(values.iter()), |row| {
+                row.get(0)
+            })?;
 
         let offset = i64::try_from(filter.offset).map_err(|_| IndexError::OffsetTooLarge)?;
         let limit = i64::from(filter.limit);
@@ -252,8 +257,7 @@ impl Index {
         let mut entries = Vec::new();
         {
             let mut statement = transaction.prepare(&query_sql)?;
-            let rows =
-                statement.query_map(params_from_iter(page_values.iter()), entry_from_row)?;
+            let rows = statement.query_map(params_from_iter(page_values.iter()), entry_from_row)?;
             for row in rows {
                 entries.push(row?);
             }
@@ -312,9 +316,10 @@ impl Index {
                 UnverifiedProtection::None => {}
             }
 
-            let fully_verified = result.verified_directories.iter().any(|directory| {
-                compare_paths(&parent_path, directory) == PathRelation::Equal
-            });
+            let fully_verified = result
+                .verified_directories
+                .iter()
+                .any(|directory| compare_paths(&parent_path, directory) == PathRelation::Equal);
             if !fully_verified {
                 if result.verified_directories.iter().any(|directory| {
                     compare_paths(&parent_path, directory) == PathRelation::Ambiguous
@@ -455,8 +460,7 @@ impl Index {
             }
             let verified = compare_paths(&indexed_path, verified_parent)
                 == PathRelation::Descendant
-                && compare_paths(&drive_root(&indexed_path), verified_drive)
-                    == PathRelation::Equal;
+                && compare_paths(&drive_root(&indexed_path), verified_drive) == PathRelation::Equal;
             if !verified {
                 report.preserved_ambiguous += 1;
                 continue;
@@ -663,7 +667,6 @@ fn create_schema(transaction: &Transaction<'_>) -> Result<(), IndexError> {
     Ok(())
 }
 
-
 fn insert_entry(transaction: &Transaction<'_>, entry: &Entry) -> Result<(), IndexError> {
     let key = path_key(&entry.full_path);
     let full_path = encode_path(&entry.full_path);
@@ -729,7 +732,10 @@ fn load_mode_paths(
     for row in rows {
         let (key, full_path) = row?;
         let full_path = decode_path(&full_path).map_err(|_| IndexError::InvalidPathEncoding)?;
-        let parent = full_path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let parent = full_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         entries.push((key, full_path, parent));
     }
     Ok(entries)
@@ -772,7 +778,10 @@ fn entry_from_row(row: &Row<'_>) -> rusqlite::Result<Entry> {
     let extension: String = row.get(2)?;
     // Parent and drive are derived from the stored display path so they keep original case;
     // the parent_path/drive_path columns hold case-folded identity keys only.
-    let parent_folder = full_path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let parent_folder = full_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
     let drive = drive_root(&full_path);
     let size_bytes: i64 = row.get(3)?;
     let category = parse_category(row, 5)?;
@@ -895,9 +904,7 @@ fn decode_path_list(bytes: &[u8]) -> Result<Vec<PathBuf>, IndexError> {
                 "selected drive path is truncated",
             ))?;
         offset += length;
-        paths.push(
-            decode_path(encoded).map_err(|_| IndexError::InvalidPathEncoding)?,
-        );
+        paths.push(decode_path(encoded).map_err(|_| IndexError::InvalidPathEncoding)?);
     }
     if offset != bytes.len() {
         return Err(IndexError::InvalidSettings(

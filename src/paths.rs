@@ -95,7 +95,9 @@ pub fn decode_os_string(bytes: &[u8]) -> Result<OsString, PathEncodingError> {
     if *tag == b'W' && data.len() % 2 == 0 {
         use std::os::windows::ffi::OsStringExt;
         let wide: Vec<u16> = data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         return Ok(OsString::from_wide(&wide));
@@ -176,7 +178,13 @@ pub fn path_key(path: &Path) -> Vec<u8> {
         use std::os::unix::ffi::OsStrExt;
         let mut bytes = vec![b'U'];
         for component in path.components() {
-            bytes.extend(component.as_os_str().as_bytes().iter().map(u8::to_ascii_lowercase));
+            bytes.extend(
+                component
+                    .as_os_str()
+                    .as_bytes()
+                    .iter()
+                    .map(u8::to_ascii_lowercase),
+            );
             bytes.push(0);
         }
         bytes

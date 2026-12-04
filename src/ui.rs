@@ -69,10 +69,7 @@ enum ApplicationAction {
     SetCategory(Option<Category>),
     SetDriveFilter(Option<PathBuf>),
     SetParentFilter(Option<PathBuf>),
-    SetMonthFilter {
-        year: String,
-        month: String,
-    },
+    SetMonthFilter { year: String, month: String },
     ClearFilters,
     PreviousPage,
     NextPage,
@@ -252,10 +249,9 @@ impl ApplicationState {
                     return;
                 }
                 self.setup_pending = true;
-                self.effects
-                    .push(ApplicationEffect::PersistSetup {
-                        selected_drives: self.draft_selected_drives.clone(),
-                    });
+                self.effects.push(ApplicationEffect::PersistSetup {
+                    selected_drives: self.draft_selected_drives.clone(),
+                });
                 self.set_status("Saving consent and drive selection...");
             }
             ApplicationAction::SetupPersisted => {
@@ -279,10 +275,9 @@ impl ApplicationState {
                     return;
                 }
                 self.drive_save_pending = true;
-                self.effects
-                    .push(ApplicationEffect::PersistDriveSelection {
-                        selected_drives: self.draft_selected_drives.clone(),
-                    });
+                self.effects.push(ApplicationEffect::PersistDriveSelection {
+                    selected_drives: self.draft_selected_drives.clone(),
+                });
                 self.set_status("Saving drive selection...");
             }
             ApplicationAction::DriveSelectionPersisted => {
@@ -333,15 +328,10 @@ impl ApplicationState {
                 self.month_number = month;
                 self.month_filter_error = match self.parsed_month_filter() {
                     Some(_) => None,
-                    None
-                        if self.month_year.is_empty() && self.month_number.is_empty() =>
-                    {
-                        None
+                    None if self.month_year.is_empty() && self.month_number.is_empty() => None,
+                    None => {
+                        Some("Enter a four-digit year and a month from 01 through 12.".to_owned())
                     }
-                    None => Some(
-                        "Enter a four-digit year and a month from 01 through 12."
-                            .to_owned(),
-                    ),
                 };
                 self.invalidate_query();
             }
@@ -374,10 +364,7 @@ impl ApplicationState {
                 }
             }
             ApplicationAction::PageLoaded(page) => {
-                let selection_path = self
-                    .selection
-                    .as_ref()
-                    .map(|entry| entry.full_path.clone());
+                let selection_path = self.selection.as_ref().map(|entry| entry.full_path.clone());
                 self.results = page.entries;
                 self.total_results = page.total;
                 let last_page = self.last_page_index();
@@ -522,14 +509,12 @@ impl ApplicationState {
             return;
         };
         let request = match action {
-            RepairAction::OpenFile => RepairRequest::open_file(
-                self.active_mode,
-                selection.full_path.clone(),
-            ),
-            RepairAction::OpenContainingFolder => RepairRequest::open_containing_folder(
-                self.active_mode,
-                selection.full_path.clone(),
-            ),
+            RepairAction::OpenFile => {
+                RepairRequest::open_file(self.active_mode, selection.full_path.clone())
+            }
+            RepairAction::OpenContainingFolder => {
+                RepairRequest::open_containing_folder(self.active_mode, selection.full_path.clone())
+            }
         };
         self.active_job = Some(ActiveJob::Repair {
             mode: self.active_mode,
@@ -541,8 +526,7 @@ impl ApplicationState {
             RepairAction::OpenFile => "Opening the selected file...",
             RepairAction::OpenContainingFolder => "Opening the selected folder...",
         });
-        self.effects
-            .push(ApplicationEffect::StartRepair(request));
+        self.effects.push(ApplicationEffect::StartRepair(request));
     }
 
     fn handle_scan_event(&mut self, event: ScanEvent) {
@@ -694,29 +678,23 @@ pub struct App {
 impl App {
     pub fn new(startup: StartupState) -> Self {
         match startup {
-            StartupState::Failed(message) => {
-                Self::startup_failed(Some(message), None)
-            }
-            StartupState::Ready(database_path) => {
-                match load_index_state(&database_path) {
-                    Ok((index, state)) => {
-                        let mut app = Self {
-                            startup_error: None,
-                            database_path: Some(database_path),
-                            index: Some(index),
-                            state,
-                            scan_receiver: None,
-                            repair_receiver: None,
-                            active_cancel: None,
-                        };
-                        app.refresh_query_if_needed();
-                        app
-                    }
-                    Err(message) => {
-                        Self::startup_failed(Some(message), Some(database_path))
-                    }
+            StartupState::Failed(message) => Self::startup_failed(Some(message), None),
+            StartupState::Ready(database_path) => match load_index_state(&database_path) {
+                Ok((index, state)) => {
+                    let mut app = Self {
+                        startup_error: None,
+                        database_path: Some(database_path),
+                        index: Some(index),
+                        state,
+                        scan_receiver: None,
+                        repair_receiver: None,
+                        active_cancel: None,
+                    };
+                    app.refresh_query_if_needed();
+                    app
                 }
-            }
+                Err(message) => Self::startup_failed(Some(message), Some(database_path)),
+            },
         }
     }
 
@@ -761,9 +739,7 @@ impl App {
                     };
                     let follow_up = match persisted {
                         Ok(()) => ApplicationAction::DriveSelectionPersisted,
-                        Err(message) => {
-                            ApplicationAction::DriveSelectionPersistenceFailed(message)
-                        }
+                        Err(message) => ApplicationAction::DriveSelectionPersistenceFailed(message),
                     };
                     self.state.reduce(follow_up);
                     let follow_up_effects = std::mem::take(&mut self.state.effects);
@@ -792,9 +768,10 @@ impl App {
 
     fn start_scan_worker(&mut self, request: ScanRequest) {
         let Some(database_path) = self.database_path.clone() else {
-            self.state.reduce(ApplicationAction::ScanEvent(ScanEvent::Failed(
-                "the database path is unavailable".to_owned(),
-            )));
+            self.state
+                .reduce(ApplicationAction::ScanEvent(ScanEvent::Failed(
+                    "the database path is unavailable".to_owned(),
+                )));
             return;
         };
         let (sender, receiver) = mpsc::channel();
@@ -806,11 +783,12 @@ impl App {
 
     fn start_repair_worker(&mut self, request: RepairRequest) {
         let Some(database_path) = self.database_path.clone() else {
-            self.state.reduce(ApplicationAction::RepairOutcome(RepairOutcome::Failed {
-                action: request.action,
-                path: request.path.clone(),
-                message: "The database path is unavailable.".to_owned(),
-            }));
+            self.state
+                .reduce(ApplicationAction::RepairOutcome(RepairOutcome::Failed {
+                    action: request.action,
+                    path: request.path.clone(),
+                    message: "The database path is unavailable.".to_owned(),
+                }));
             return;
         };
         let (sender, receiver) = mpsc::channel();
@@ -868,8 +846,7 @@ impl App {
                     }
                 }
             }
-            hit_message_limit |= !scan_terminal
-                && scan_events.len() >= MAX_MESSAGES_PER_FRAME;
+            hit_message_limit |= !scan_terminal && scan_events.len() >= MAX_MESSAGES_PER_FRAME;
         }
         if scan_terminal || scan_disconnected {
             self.scan_receiver = None;
@@ -886,20 +863,14 @@ impl App {
         let mut repair_terminal = false;
         let mut repair_disconnected = false;
         if let Some(receiver) = self.repair_receiver.as_ref() {
-            for _ in 0..MAX_MESSAGES_PER_FRAME {
-                match receiver.try_recv() {
-                    Ok(outcome) => {
-                        received = true;
-                        repair_terminal = true;
-                        repair_outcomes.push(outcome);
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        repair_disconnected = true;
-                        break;
-                    }
+            match receiver.try_recv() {
+                Ok(outcome) => {
+                    received = true;
+                    repair_terminal = true;
+                    repair_outcomes.push(outcome);
                 }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => repair_disconnected = true,
             }
         }
         if repair_terminal || repair_disconnected {
@@ -978,12 +949,8 @@ fn same_path(left: &Path, right: &Path) -> bool {
 
 fn same_path_list(left: &[PathBuf], right: &[PathBuf]) -> bool {
     left.len() == right.len()
-        && left
-            .iter()
-            .all(|path| contains_path(right, path))
-        && right
-            .iter()
-            .all(|path| contains_path(left, path))
+        && left.iter().all(|path| contains_path(right, path))
+        && right.iter().all(|path| contains_path(left, path))
 }
 
 fn set_path_membership(paths: &mut Vec<PathBuf>, path: PathBuf, selected: bool) {
@@ -1048,11 +1015,7 @@ fn draw_status(ui: &mut egui::Ui, state: &ApplicationState) {
     }
 }
 
-fn draw_setup(
-    ui: &mut egui::Ui,
-    state: &ApplicationState,
-    actions: &mut Vec<ApplicationAction>,
-) {
+fn draw_setup(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<ApplicationAction>) {
     ui.heading("First-run setup");
     ui.label(CONSENT_COPY);
     ui.separator();
@@ -1113,11 +1076,7 @@ fn draw_setup(
     draw_status(ui, state);
 }
 
-fn draw_main(
-    ui: &mut egui::Ui,
-    state: &ApplicationState,
-    actions: &mut Vec<ApplicationAction>,
-) {
+fn draw_main(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<ApplicationAction>) {
     draw_mode_selector(ui, state, actions);
     ui.label(if state.mode_scanned(state.active_mode) {
         format!("{} mode has been scanned.", mode_label(state.active_mode))
@@ -1301,10 +1260,7 @@ fn draw_filter_controls(
         }
     });
     if let Some(error) = &state.month_filter_error {
-        ui.colored_label(
-            egui::Color32::from_rgb(190, 45, 45),
-            error.as_str(),
-        );
+        ui.colored_label(egui::Color32::from_rgb(190, 45, 45), error.as_str());
     }
     if ui.button("Clear all filters").clicked() {
         actions.push(ApplicationAction::ClearFilters);
@@ -1341,10 +1297,7 @@ fn draw_worker_controls(
                     .unwrap_or_else(|| "starting".to_owned())
             ));
             if ui
-                .add_enabled(
-                    !*cancel_requested,
-                    egui::Button::new("Cancel scan"),
-                )
+                .add_enabled(!*cancel_requested, egui::Button::new("Cancel scan"))
                 .clicked()
             {
                 actions.push(ApplicationAction::RequestCancellation);
@@ -1373,10 +1326,7 @@ fn draw_worker_controls(
                 }
             });
             if ui
-                .add_enabled(
-                    !*cancel_requested,
-                    egui::Button::new("Cancel open/repair"),
-                )
+                .add_enabled(!*cancel_requested, egui::Button::new("Cancel open/repair"))
                 .clicked()
             {
                 actions.push(ApplicationAction::RequestCancellation);
@@ -1509,14 +1459,10 @@ fn draw_result_page(
                             entry.file_name.to_string_lossy().into_owned(),
                         );
                         if response.clicked() {
-                            actions.push(ApplicationAction::SelectResult(
-                                entry.full_path.clone(),
-                            ));
+                            actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
                         }
                         if response.double_clicked() {
-                            actions.push(ApplicationAction::SelectResult(
-                                entry.full_path.clone(),
-                            ));
+                            actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
                             actions.push(ApplicationAction::OpenSelectedFile);
                         }
                         ui.label(category_label(entry.category));
@@ -1539,10 +1485,7 @@ impl eframe::App for App {
             ui.heading("Shiori");
             if let Some(message) = &self.startup_error {
                 ui.heading("Initialization failed");
-                ui.colored_label(
-                    egui::Color32::from_rgb(190, 45, 45),
-                    message.as_str(),
-                );
+                ui.colored_label(egui::Color32::from_rgb(190, 45, 45), message.as_str());
                 return;
             }
             if self.state.requires_setup() {
@@ -1598,12 +1541,7 @@ mod tests {
     }
 
     fn initialized_state(mode: Mode) -> ApplicationState {
-        let mut state = ApplicationState::new(
-            true,
-            drives(),
-            drives(),
-            [true, false],
-        );
+        let mut state = ApplicationState::new(true, drives(), drives(), [true, false]);
         state.reduce(ApplicationAction::SwitchMode(mode));
         state
     }
@@ -1623,7 +1561,10 @@ mod tests {
         assert!(state.effects.is_empty());
         assert!(!state.consent_given);
 
-        state.reduce(ApplicationAction::ToggleDriveSelection(drives()[0].clone(), true));
+        state.reduce(ApplicationAction::ToggleDriveSelection(
+            drives()[0].clone(),
+            true,
+        ));
         state.reduce(ApplicationAction::ConfirmSetup);
         assert_eq!(state.effects.len(), 1);
         assert_eq!(
@@ -1640,7 +1581,10 @@ mod tests {
     fn setup_confirmation_starts_only_the_active_mode() {
         let mut state = ApplicationState::new(false, Vec::new(), drives(), [false, false]);
         state.reduce(ApplicationAction::SetSetupConsent(true));
-        state.reduce(ApplicationAction::ToggleDriveSelection(drives()[0].clone(), true));
+        state.reduce(ApplicationAction::ToggleDriveSelection(
+            drives()[0].clone(),
+            true,
+        ));
         state.reduce(ApplicationAction::SwitchMode(Mode::Docs));
         state.reduce(ApplicationAction::ConfirmSetup);
         state.reduce(ApplicationAction::SetupPersisted);
@@ -1671,11 +1615,7 @@ mod tests {
     fn switching_to_an_unscanned_mode_resets_the_page_without_scanning() {
         let mut state = initialized_state(Mode::Media);
         state.reduce(ApplicationAction::PageLoaded(QueryPage {
-            entries: vec![entry(
-                r"C:\Photos\photo.jpg",
-                Mode::Media,
-                Category::Image,
-            )],
+            entries: vec![entry(r"C:\Photos\photo.jpg", Mode::Media, Category::Image)],
             total: 101,
         }));
         state.reduce(ApplicationAction::NextPage);
@@ -1697,16 +1637,12 @@ mod tests {
     fn search_filters_and_pagination_build_a_bounded_database_query() {
         let mut state = initialized_state(Mode::Media);
         state.reduce(ApplicationAction::PageLoaded(QueryPage {
-            entries: vec![entry(
-                r"C:\Photos\photo.jpg",
-                Mode::Media,
-                Category::Image,
-            )],
+            entries: vec![entry(r"C:\Photos\photo.jpg", Mode::Media, Category::Image)],
             total: PAGE_SIZE as u64 * 2 + 1,
         }));
-        state.reduce(ApplicationAction::SelectResult(
-            PathBuf::from(r"C:\Photos\photo.jpg"),
-        ));
+        state.reduce(ApplicationAction::SelectResult(PathBuf::from(
+            r"C:\Photos\photo.jpg",
+        )));
         state.reduce(ApplicationAction::NextPage);
         assert_eq!(state.page_index, 1);
         state.reduce(ApplicationAction::PreviousPage);
@@ -1729,10 +1665,7 @@ mod tests {
         assert_eq!(filter.search.as_deref(), Some("annual"));
         assert_eq!(filter.category, Some(Category::Image));
         assert_eq!(filter.drive, Some(drives()[0].clone()));
-        assert_eq!(
-            filter.parent_folder,
-            Some(PathBuf::from(r"C:\Photos"))
-        );
+        assert_eq!(filter.parent_folder, Some(PathBuf::from(r"C:\Photos")));
         assert_eq!(filter.modified_month, Some((2026, 11)));
         assert_eq!(filter.limit, PAGE_SIZE);
         assert_eq!(filter.offset, 0);
@@ -1742,11 +1675,7 @@ mod tests {
 
     #[test]
     fn repeated_progress_preserves_the_previous_live_result_page() {
-        let result = entry(
-            r"C:\Photos\photo.jpg",
-            Mode::Media,
-            Category::Image,
-        );
+        let result = entry(r"C:\Photos\photo.jpg", Mode::Media, Category::Image);
         let mut state = initialized_state(Mode::Media);
         state.reduce(ApplicationAction::PageLoaded(QueryPage {
             entries: vec![result.clone()],
@@ -1771,11 +1700,7 @@ mod tests {
     #[test]
     fn cancellation_and_scan_errors_leave_visible_status_and_live_results() {
         let mut state = initialized_state(Mode::Media);
-        let result = entry(
-            r"C:\Photos\photo.jpg",
-            Mode::Media,
-            Category::Image,
-        );
+        let result = entry(r"C:\Photos\photo.jpg", Mode::Media, Category::Image);
         state.reduce(ApplicationAction::PageLoaded(QueryPage {
             entries: vec![result.clone()],
             total: 1,
@@ -1804,25 +1729,21 @@ mod tests {
     #[test]
     fn completed_scan_exposes_bounded_warnings_without_replacing_live_results() {
         let mut state = initialized_state(Mode::Media);
-        let result = entry(
-            r"C:\Photos\photo.jpg",
-            Mode::Media,
-            Category::Image,
-        );
+        let result = entry(r"C:\Photos\photo.jpg", Mode::Media, Category::Image);
         state.reduce(ApplicationAction::PageLoaded(QueryPage {
             entries: vec![result.clone()],
             total: 1,
         }));
         state.reduce(ApplicationAction::RequestFullRescan);
-        state.reduce(ApplicationAction::ScanEvent(ScanEvent::Finished(ScanResult {
-            mode: Mode::Media,
-            entries: vec![result.clone()],
-            verified_directories: vec![PathBuf::from(r"C:\Photos")],
-            unverified_paths: vec![PathBuf::from(r"C:\Restricted")],
-            warnings: (0..30)
-                .map(|index| format!("warning {index}"))
-                .collect(),
-        })));
+        state.reduce(ApplicationAction::ScanEvent(ScanEvent::Finished(
+            ScanResult {
+                mode: Mode::Media,
+                entries: vec![result.clone()],
+                verified_directories: vec![PathBuf::from(r"C:\Photos")],
+                unverified_paths: vec![PathBuf::from(r"C:\Restricted")],
+                warnings: (0..30).map(|index| format!("warning {index}")).collect(),
+            },
+        )));
 
         assert_eq!(state.results, vec![result]);
         assert_eq!(state.warning_messages.len(), super::MAX_VISIBLE_WARNINGS);
@@ -1834,11 +1755,7 @@ mod tests {
     #[test]
     fn selected_folder_rescan_is_recursive_while_full_rescan_uses_selected_drives() {
         let mut state = initialized_state(Mode::Media);
-        let selected = entry(
-            r"C:\Photos\Trip\photo.jpg",
-            Mode::Media,
-            Category::Image,
-        );
+        let selected = entry(r"C:\Photos\Trip\photo.jpg", Mode::Media, Category::Image);
         state.reduce(ApplicationAction::PageLoaded(QueryPage {
             entries: vec![selected],
             total: 1,
@@ -1856,13 +1773,15 @@ mod tests {
             vec![ScanScope::Recursive(PathBuf::from(r"C:\Photos\Trip"))]
         );
 
-        state.reduce(ApplicationAction::ScanEvent(ScanEvent::Finished(ScanResult {
-            mode: Mode::Media,
-            entries: Vec::new(),
-            verified_directories: vec![PathBuf::from(r"C:\Photos\Trip")],
-            unverified_paths: Vec::new(),
-            warnings: Vec::new(),
-        })));
+        state.reduce(ApplicationAction::ScanEvent(ScanEvent::Finished(
+            ScanResult {
+                mode: Mode::Media,
+                entries: Vec::new(),
+                verified_directories: vec![PathBuf::from(r"C:\Photos\Trip")],
+                unverified_paths: Vec::new(),
+                warnings: Vec::new(),
+            },
+        )));
         state.reduce(ApplicationAction::RequestFullRescan);
         let Some(ApplicationEffect::StartScan(full_request)) = state.effects.first() else {
             panic!("full rescan did not request a scan");
@@ -1880,11 +1799,7 @@ mod tests {
     fn overlapping_scan_and_repair_actions_are_refused() {
         let mut state = initialized_state(Mode::Media);
         state.reduce(ApplicationAction::PageLoaded(QueryPage {
-            entries: vec![entry(
-                r"C:\Photos\photo.jpg",
-                Mode::Media,
-                Category::Image,
-            )],
+            entries: vec![entry(r"C:\Photos\photo.jpg", Mode::Media, Category::Image)],
             total: 1,
         }));
         state.reduce(ApplicationAction::SelectResult(PathBuf::from(
@@ -1905,11 +1820,7 @@ mod tests {
     #[test]
     fn open_actions_use_lossless_selected_paths_and_repair_outcomes_refresh_results() {
         let mut state = initialized_state(Mode::Media);
-        let selected = entry(
-            r"C:\Photos\photo.jpg",
-            Mode::Media,
-            Category::Image,
-        );
+        let selected = entry(r"C:\Photos\photo.jpg", Mode::Media, Category::Image);
         state.reduce(ApplicationAction::PageLoaded(QueryPage {
             entries: vec![selected.clone()],
             total: 1,
@@ -1940,11 +1851,7 @@ mod tests {
     #[test]
     fn open_folder_also_uses_the_selected_index_path_and_repair_worker() {
         let mut state = initialized_state(Mode::Docs);
-        let selected = entry(
-            r"C:\Documents\report.pdf",
-            Mode::Docs,
-            Category::Document,
-        );
+        let selected = entry(r"C:\Documents\report.pdf", Mode::Docs, Category::Document);
         state.reduce(ApplicationAction::PageLoaded(QueryPage {
             entries: vec![selected.clone()],
             total: 1,
