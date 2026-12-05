@@ -808,26 +808,20 @@ pub struct App {
 impl App {
     pub fn new(startup: StartupState, admin_status: AdminStatus) -> Self {
         let mut app = match startup {
-            StartupState::Failed(message) => {
-                Self::startup_failed(Some(message), None)
-            }
-            StartupState::Ready(database_path) => {
-                match load_index_state(&database_path) {
-                    Ok((index, state)) => Self {
-                        startup_error: None,
-                        database_path: Some(database_path),
-                        index: Some(index),
-                        state,
-                        scan_receiver: None,
-                        repair_receiver: None,
-                        active_cancel: None,
-                        close_requested: false,
-                    },
-                    Err(message) => {
-                        Self::startup_failed(Some(message), Some(database_path))
-                    }
-                }
-            }
+            StartupState::Failed(message) => Self::startup_failed(Some(message), None),
+            StartupState::Ready(database_path) => match load_index_state(&database_path) {
+                Ok((index, state)) => Self {
+                    startup_error: None,
+                    database_path: Some(database_path),
+                    index: Some(index),
+                    state,
+                    scan_receiver: None,
+                    repair_receiver: None,
+                    active_cancel: None,
+                    close_requested: false,
+                },
+                Err(message) => Self::startup_failed(Some(message), Some(database_path)),
+            },
         };
         if let AdminStatus::Unknown(message) = &admin_status {
             app.state.set_status_error(format!(
@@ -1294,11 +1288,7 @@ fn draw_setup(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<App
     ui.label("Consent and drive choices are persisted only after this confirmation.");
 }
 
-fn draw_main(
-    ui: &mut egui::Ui,
-    state: &ApplicationState,
-    actions: &mut Vec<ApplicationAction>,
-) {
+fn draw_main(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<ApplicationAction>) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         draw_filter_controls(ui, state, actions);
@@ -1472,7 +1462,10 @@ fn draw_filter_controls(
         }
         if state.parent_filter.is_some() {
             if ui
-                .add_enabled(!state.is_busy(), egui::Button::new("Open folder in Explorer"))
+                .add_enabled(
+                    !state.is_busy(),
+                    egui::Button::new("Open folder in Explorer"),
+                )
                 .clicked()
             {
                 actions.push(ApplicationAction::OpenFilterFolder);
@@ -1670,11 +1663,7 @@ fn draw_results_toolbar(
     });
 }
 
-fn draw_results(
-    ui: &mut egui::Ui,
-    state: &ApplicationState,
-    actions: &mut Vec<ApplicationAction>,
-) {
+fn draw_results(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<ApplicationAction>) {
     if state.results.is_empty() {
         ui.label(if state.mode_scanned(state.active_mode) {
             "No indexed results match the current filters."
@@ -1826,7 +1815,10 @@ fn draw_file_name_cell(
             for (label, action) in [
                 ("Open", ApplicationAction::OpenSelectedFile),
                 ("Open with…", ApplicationAction::OpenSelectedWith),
-                ("Open containing folder", ApplicationAction::OpenSelectedFolder),
+                (
+                    "Open containing folder",
+                    ApplicationAction::OpenSelectedFolder,
+                ),
             ] {
                 if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
                     actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
@@ -1846,10 +1838,11 @@ fn draw_metadata_cells(ui: &mut egui::Ui, entry: &Entry) {
             ui.label(modified);
         }
         Err(error) => {
-            ui.colored_label(ERROR_COLOR, "Invalid date").on_hover_text(format!(
-                "Unix time {} could not be converted: {error}",
-                entry.modified_timestamp
-            ));
+            ui.colored_label(ERROR_COLOR, "Invalid date")
+                .on_hover_text(format!(
+                    "Unix time {} could not be converted: {error}",
+                    entry.modified_timestamp
+                ));
         }
     }
     ui.label(if entry.extension.is_empty() {
@@ -2325,6 +2318,7 @@ mod tests {
     fn tree_arrows_and_view_switches_do_not_change_the_query() {
         let (mut state, selected) = state_with_selected_photo();
         state.reduce(ApplicationAction::NextPage);
+        state.reduce(ApplicationAction::SelectResult(selected.full_path.clone()));
         state.query_dirty = false;
         let folder = PathBuf::from(r"C:\Photos\Trip");
 
@@ -2411,7 +2405,11 @@ mod tests {
 
     #[test]
     fn compact_folder_chain_merges_single_child_folders_without_files() {
-        let photo = entry(r"C:\Photos\2024\Trip\photo.jpg", Mode::Media, Category::Image);
+        let photo = entry(
+            r"C:\Photos\2024\Trip\photo.jpg",
+            Mode::Media,
+            Category::Image,
+        );
         let roots = build_folder_tree(&[photo]);
         let (label, deepest) = compact_folder_chain(&roots[0]);
 

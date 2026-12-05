@@ -383,11 +383,36 @@ fn parent_filter_is_recursive_component_safe_and_composes_with_filters_and_pages
     let photos = root.join("Photos");
     let nested = photos.join("Nested");
     let sibling = root.join("Photos-old");
-    let direct = entry(&photos.join("direct.jpg"), Mode::Media, Category::Image, 1_705_276_800);
-    let deep = entry(&nested.join("deep.jpg"), Mode::Media, Category::Image, 1_705_276_800);
-    let deep_video = entry(&nested.join("deep.mp4"), Mode::Media, Category::Video, 1_705_276_800);
-    let later = entry(&nested.join("later.jpg"), Mode::Media, Category::Image, 1_710_460_800);
-    let outside = entry(&sibling.join("outside.jpg"), Mode::Media, Category::Image, 1_705_276_800);
+    let direct = entry(
+        &photos.join("direct.jpg"),
+        Mode::Media,
+        Category::Image,
+        1_705_276_800,
+    );
+    let deep = entry(
+        &nested.join("deep.jpg"),
+        Mode::Media,
+        Category::Image,
+        1_705_276_800,
+    );
+    let deep_video = entry(
+        &nested.join("deep.mp4"),
+        Mode::Media,
+        Category::Video,
+        1_705_276_800,
+    );
+    let later = entry(
+        &nested.join("later.jpg"),
+        Mode::Media,
+        Category::Image,
+        1_710_460_800,
+    );
+    let outside = entry(
+        &sibling.join("outside.jpg"),
+        Mode::Media,
+        Category::Image,
+        1_705_276_800,
+    );
     let mut paged_files: Vec<Entry> = (0..5)
         .map(|number| {
             entry(
@@ -420,7 +445,11 @@ fn parent_filter_is_recursive_component_safe_and_composes_with_filters_and_pages
     scoped.limit = 100;
     let page = index.query(scoped).unwrap();
     assert_eq!(page.total, 9);
-    let scoped_paths: Vec<PathBuf> = page.entries.into_iter().map(|item| item.full_path).collect();
+    let scoped_paths: Vec<PathBuf> = page
+        .entries
+        .into_iter()
+        .map(|item| item.full_path)
+        .collect();
     assert!(scoped_paths.contains(&direct.full_path));
     assert!(scoped_paths.contains(&deep.full_path));
     assert!(!scoped_paths.contains(&outside.full_path));

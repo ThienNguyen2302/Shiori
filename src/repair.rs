@@ -378,7 +378,10 @@ fn start_explorer_selection(file_path: &Path) -> io::Result<()> {
 #[cfg(not(windows))]
 fn start_explorer_selection(file_path: &Path) -> io::Result<()> {
     let parent = file_path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "the file has no containing folder")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the file has no containing folder",
+        )
     })?;
     system_shell_open(parent)
 }
@@ -433,9 +436,7 @@ pub fn execute_repair(
         RepairAction::OpenFile | RepairAction::OpenWith => {
             open_file_or_repair(request, &mut index, entry, cancel, dependencies)
         }
-        RepairAction::OpenContainingFolder => {
-            open_containing_folder(request, entry, dependencies)
-        }
+        RepairAction::OpenContainingFolder => open_containing_folder(request, entry, dependencies),
         RepairAction::OpenFolder => unreachable!("folder requests return before index lookup"),
     }
 }
@@ -566,12 +567,27 @@ fn open_containing_folder(
     match dependencies.filesystem.metadata(&parent) {
         Ok(PathKind::Directory) => {
             let launcher = dependencies.launcher.as_ref();
-            // Select the file in Explorer only when it still exists as a file; otherwise
-            // open the verified folder itself.
             let file = entry.full_path;
             let result = match dependencies.filesystem.metadata(&file) {
                 Ok(PathKind::File) => launcher.select_in_explorer(&file),
-                _ => launcher.open(&parent),
+                Ok(PathKind::Directory | PathKind::Other) => {
+                    return failed(
+                        &request,
+                        file,
+                        "The indexed path no longer refers to a file; the containing folder was not opened."
+                            .to_owned(),
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => launcher.open(&parent),
+                Err(error) => {
+                    return failed(
+                        &request,
+                        file,
+                        format!(
+                            "The indexed file could not be inspected; the containing folder was not opened: {error}"
+                        ),
+                    );
+                }
             };
             match result {
                 Ok(()) => RepairOutcome::Launched {
@@ -978,11 +994,7 @@ fn validate_action_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn launch(
-    request: &RepairRequest,
-    path: PathBuf,
-    launcher: &dyn RepairLauncher,
-) -> RepairOutcome {
+fn launch(request: &RepairRequest, path: PathBuf, launcher: &dyn RepairLauncher) -> RepairOutcome {
     if request.action == RepairAction::OpenWith {
         return match launcher.open_with(&path) {
             Ok(()) => RepairOutcome::Launched {
@@ -1018,11 +1030,7 @@ fn launch(
                 ),
             }
         }
-        Err(error) => failed(
-            request,
-            path,
-            format!("The launch failed: {error}"),
-        ),
+        Err(error) => failed(request, path, format!("The launch failed: {error}")),
     }
 }
 
@@ -1051,6 +1059,9 @@ mod tests {
     #[test]
     fn explorer_select_argument_quotes_the_path() {
         let argument = explorer_select_argument(Path::new(r"C:\Media\My Photo.jpg"));
-        assert_eq!(argument, std::ffi::OsString::from(r#"/select,"C:\Media\My Photo.jpg""#));
+        assert_eq!(
+            argument,
+            std::ffi::OsString::from(r#"/select,"C:\Media\My Photo.jpg""#)
+        );
     }
 }
