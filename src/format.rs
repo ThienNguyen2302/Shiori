@@ -22,9 +22,7 @@ pub fn format_size(bytes: u64) -> String {
 #[cfg(windows)]
 pub fn format_modified(unix_seconds: i64) -> io::Result<String> {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows_sys::Win32::System::Time::{
-        FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime,
-    };
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
     const UNIX_EPOCH_AS_FILETIME_SECONDS: i64 = 11_644_473_600;
     const FILETIME_TICKS_PER_SECOND: i64 = 10_000_000;

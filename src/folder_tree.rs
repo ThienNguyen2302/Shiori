@@ -145,10 +145,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn ascii_case_variants_share_one_folder_node() {
-        let tree = build_folder_tree(&[
-            entry(r"C:\Photos\one.jpg"),
-            entry(r"c:\PHOTOS\two.jpg"),
-        ]);
+        let tree = build_folder_tree(&[entry(r"C:\Photos\one.jpg"), entry(r"c:\PHOTOS\two.jpg")]);
 
         assert_eq!(tree.len(), 1);
         assert_eq!(tree[0].folders.len(), 1);

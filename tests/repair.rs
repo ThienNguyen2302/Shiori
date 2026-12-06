@@ -127,12 +127,18 @@ impl RepairLauncher for RecordingLauncher {
     }
 
     fn open_with(&self, path: &Path) -> io::Result<()> {
-        self.open_with_calls.lock().unwrap().push(path.to_path_buf());
+        self.open_with_calls
+            .lock()
+            .unwrap()
+            .push(path.to_path_buf());
         self.result()
     }
 
     fn select_in_explorer(&self, file_path: &Path) -> io::Result<()> {
-        self.select_calls.lock().unwrap().push(file_path.to_path_buf());
+        self.select_calls
+            .lock()
+            .unwrap()
+            .push(file_path.to_path_buf());
         self.result()
     }
 }
@@ -1073,7 +1079,10 @@ fn containing_folder_opens_the_parent_when_the_file_is_gone() {
 
     let filesystem = Arc::new(StubFileSystem::with(vec![
         (parent.clone(), MetadataResponse::Kind(PathKind::Directory)),
-        (indexed_file.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+        (
+            indexed_file.clone(),
+            MetadataResponse::Error(io::ErrorKind::NotFound),
+        ),
     ]));
     let launcher = Arc::new(RecordingLauncher::default());
     let scanner = Arc::new(RecordingScanner::unused());
@@ -1091,6 +1100,80 @@ fn containing_folder_opens_the_parent_when_the_file_is_gone() {
         }
     );
     assert_eq!(launcher.calls(), vec![parent]);
+    assert!(launcher.select_calls().is_empty());
+}
+
+#[test]
+fn containing_folder_reports_file_metadata_errors_without_launching_parent() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let parent = directory.path().join("Docs");
+    let indexed_file = parent.join("report.pdf");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Docs,
+            vec![entry(&indexed_file, Mode::Docs, Category::Document)],
+            vec![parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let filesystem = Arc::new(StubFileSystem::with(vec![
+        (parent, MetadataResponse::Kind(PathKind::Directory)),
+        (
+            indexed_file.clone(),
+            MetadataResponse::Error(io::ErrorKind::PermissionDenied),
+        ),
+    ]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let scanner = Arc::new(RecordingScanner::unused());
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_containing_folder(Mode::Docs, indexed_file),
+        &dependencies(filesystem, Arc::clone(&launcher), scanner),
+    );
+
+    assert_failure_mentions(&outcome, "could not be inspected");
+    assert!(launcher.calls().is_empty());
+    assert!(launcher.select_calls().is_empty());
+}
+
+#[test]
+fn containing_folder_rejects_indexed_paths_that_are_no_longer_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let parent = directory.path().join("Docs");
+    let indexed_file = parent.join("report.pdf");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Docs,
+            vec![entry(&indexed_file, Mode::Docs, Category::Document)],
+            vec![parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let filesystem = Arc::new(StubFileSystem::with(vec![
+        (parent, MetadataResponse::Kind(PathKind::Directory)),
+        (
+            indexed_file.clone(),
+            MetadataResponse::Kind(PathKind::Directory),
+        ),
+    ]));
+    let launcher = Arc::new(RecordingLauncher::default());
+    let scanner = Arc::new(RecordingScanner::unused());
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_containing_folder(Mode::Docs, indexed_file),
+        &dependencies(filesystem, Arc::clone(&launcher), scanner),
+    );
+
+    assert_failure_mentions(&outcome, "no longer refers to a file");
+    assert!(launcher.calls().is_empty());
     assert!(launcher.select_calls().is_empty());
 }
 
@@ -1131,7 +1214,10 @@ fn missing_association_falls_back_to_the_open_with_chooser() {
             ),
         );
 
-        assert_eq!(outcome, RepairOutcome::OpenWithFallback { path: file.clone() });
+        assert_eq!(
+            outcome,
+            RepairOutcome::OpenWithFallback { path: file.clone() }
+        );
         assert!(outcome.to_string().contains("Open with"));
         assert_eq!(launcher.calls(), vec![file.clone()]);
         assert_eq!(launcher.open_with_calls(), vec![file.clone()]);
@@ -1225,7 +1311,10 @@ fn open_folder_launches_only_existing_directories_without_an_index_entry() {
     let filesystem = Arc::new(StubFileSystem::with(vec![
         (folder.clone(), MetadataResponse::Kind(PathKind::Directory)),
         (file.clone(), MetadataResponse::Kind(PathKind::File)),
-        (missing.clone(), MetadataResponse::Error(io::ErrorKind::NotFound)),
+        (
+            missing.clone(),
+            MetadataResponse::Error(io::ErrorKind::NotFound),
+        ),
     ]));
     let launcher = Arc::new(RecordingLauncher::default());
     let scanner = Arc::new(RecordingScanner::unused());
