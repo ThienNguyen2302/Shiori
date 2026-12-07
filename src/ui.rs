@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crate::admin::{is_uac_cancelled, relaunch_as_admin};
+use crate::admin::{
+    current_user_sid, is_uac_cancelled, new_scan_handoff_token, relaunch_as_admin,
+};
 use crate::folder_tree::{build_folder_tree, FolderTreeNode};
 use crate::format::{format_modified, format_size};
 use crate::index::{Index, QueryFilter, QueryPage};
@@ -29,6 +31,12 @@ original files; indexed originals remain unchanged.";
 
 pub enum StartupState {
     Ready(PathBuf),
+    ContinueScan {
+        database_path: PathBuf,
+        token: String,
+        requester_sid: String,
+        process_sid: String,
+    },
     Failed(String),
 }
 
@@ -92,10 +100,14 @@ enum ApplicationEffect {
     PersistSetup { selected_drives: Vec<PathBuf> },
     PickCustomFolder,
     PersistScanTarget(ScanTarget),
-    StartScan(ScanRequest),
+    StartScan {
+        request: ScanRequest,
+        kind: ScanKind,
+    },
+    SpawnScan(ScanRequest),
     StartRepair(RepairRequest),
     CancelWorker,
-    RelaunchAdmin,
+    RelaunchAdmin(ScanRequest),
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +138,10 @@ enum ApplicationAction {
     SelectResult(PathBuf),
     RequestFullRescan,
     RequestFolderRescan,
+    RequestScan(ScanRequest, ScanKind, Option<ScanTarget>),
+    ConfirmStandardScan,
+    ConfirmAdminScan,
+    CancelScanPrompt,
     OpenSelectedFile,
     OpenSelectedWith,
     OpenSelectedFolder,
@@ -133,7 +149,6 @@ enum ApplicationAction {
     SelectTreeFolder(PathBuf),
     ToggleTreeFolder(PathBuf),
     SetResultsView(ResultsView),
-    RequestAdminRelaunch,
     AdminRelaunchSucceeded,
     AdminRelaunchCancelled,
     AdminRelaunchFailed(String),
@@ -152,6 +167,11 @@ struct ApplicationState {
     scan_target: ScanTarget,
     pending_scan_target: Option<ScanTarget>,
     custom_picker_pending: bool,
+    pending_scan: Option<ScanRequest>,
+    pending_scan_kind: Option<ScanKind>,
+    pending_scan_filter_target: Option<ScanTarget>,
+    scan_start_pending: bool,
+    admin_relaunch_pending: bool,
     setup_consent: bool,
     setup_pending: bool,
     mode_scan_state: [bool; 2],
@@ -195,6 +215,11 @@ impl ApplicationState {
             scan_target: ScanTarget::All,
             pending_scan_target: None,
             custom_picker_pending: false,
+            pending_scan: None,
+            pending_scan_kind: None,
+            pending_scan_filter_target: None,
+            scan_start_pending: false,
+            admin_relaunch_pending: false,
             setup_consent: false,
             setup_pending: false,
             mode_scan_state,
@@ -253,6 +278,17 @@ impl ApplicationState {
         self.active_job.is_some()
     }
 
+    fn scan_controls_disabled(&self) -> bool {
+        self.is_busy()
+            || self.setup_pending
+            || self.custom_picker_pending
+            || self.pending_scan_target.is_some()
+            || self.pending_scan.is_some()
+            || self.scan_start_pending
+            || self.admin_relaunch_pending
+            || self.close_after_relaunch
+    }
+
     fn mode_scanned(&self, mode: Mode) -> bool {
         self.mode_scan_state[mode_index(mode)]
     }
@@ -303,11 +339,7 @@ impl ApplicationState {
     }
 
     fn request_scan_target_persistence(&mut self, target: ScanTarget) {
-        if self.requires_setup()
-            || self.is_busy()
-            || self.custom_picker_pending
-            || self.pending_scan_target.is_some()
-        {
+        if self.requires_setup() || self.scan_controls_disabled() {
             return;
         }
         if matches!(&target, ScanTarget::Custom(_)) {
@@ -347,8 +379,112 @@ impl ApplicationState {
         }
     }
 
+    fn request_full_scan(&mut self, kind: ScanKind) {
+        if self.requires_setup() || self.scan_controls_disabled() {
+            return;
+        }
+        let request = match scan_request(
+            self.active_mode,
+            &self.scan_target,
+            &self.available_drives,
+        ) {
+            Ok(request) => request,
+            Err(message) => {
+                self.set_status_error(format!("The scan request is invalid: {message}"));
+                return;
+            }
+        };
+        let filter_target = match &self.scan_target {
+            ScanTarget::All => None,
+            ScanTarget::Custom(path) => Some(ScanTarget::Custom(path.clone())),
+        };
+        self.request_scan(request, kind, filter_target);
+    }
+
+    fn request_scan(
+        &mut self,
+        request: ScanRequest,
+        kind: ScanKind,
+        filter_target: Option<ScanTarget>,
+    ) {
+        if self.requires_setup() || self.scan_controls_disabled() {
+            return;
+        }
+        if request.mode != self.active_mode {
+            self.set_status_error("The scan request mode does not match the active mode.");
+            return;
+        }
+        match self.admin_status.clone() {
+            AdminStatus::Elevated => self.queue_scan_start(request, kind, filter_target),
+            AdminStatus::Standard => {
+                self.pending_scan = Some(request);
+                self.pending_scan_kind = Some(kind);
+                self.pending_scan_filter_target = filter_target;
+                self.set_status("Choose how to run this scan.");
+            }
+            AdminStatus::Unknown(message) => self.set_status_error(format!(
+                "The scan cannot start because Administrator status is unknown: {message}"
+            )),
+        }
+    }
+
+    fn queue_scan_start(
+        &mut self,
+        request: ScanRequest,
+        kind: ScanKind,
+        filter_target: Option<ScanTarget>,
+    ) {
+        if let Some(target) = filter_target {
+            self.align_scan_filters(&target);
+            self.page_index = 0;
+            self.selection = None;
+            self.query_dirty = true;
+        }
+        self.scan_start_pending = true;
+        self.effects
+            .push(ApplicationEffect::StartScan { request, kind });
+    }
+
+    fn begin_scan(&mut self, request: ScanRequest, kind: ScanKind) {
+        self.active_job = Some(ActiveJob::Scan {
+            mode: request.mode,
+            kind,
+            count: 0,
+            current_directory: None,
+            cancel_requested: false,
+        });
+        self.warning_messages.clear();
+        self.warning_overflow = 0;
+        self.status_is_error = false;
+        self.status_message = format!(
+            "Scanning {} mode with the previous live results still available...",
+            mode_label(request.mode)
+        );
+        self.effects.push(ApplicationEffect::SpawnScan(request));
+    }
+
     fn reduce(&mut self, action: ApplicationAction) {
         self.effects.clear();
+        if self.pending_scan.is_some()
+            && !matches!(
+                &action,
+                ApplicationAction::ConfirmStandardScan
+                    | ApplicationAction::ConfirmAdminScan
+                    | ApplicationAction::CancelScanPrompt
+            )
+        {
+            return;
+        }
+        if self.admin_relaunch_pending
+            && !matches!(
+                &action,
+                ApplicationAction::AdminRelaunchSucceeded
+                    | ApplicationAction::AdminRelaunchCancelled
+                    | ApplicationAction::AdminRelaunchFailed(_)
+            )
+        {
+            return;
+        }
         match action {
             ApplicationAction::SetSetupConsent(consent) => {
                 if !self.setup_pending {
@@ -389,7 +525,7 @@ impl ApplicationState {
                 self.consent_given = true;
                 self.selected_drives = self.draft_selected_drives.clone();
                 self.set_status("Local-only consent and drive selection saved.");
-                self.start_full_scan(ScanKind::Full);
+                self.request_full_scan(ScanKind::Full);
             }
             ApplicationAction::SetupPersistenceFailed(message) => {
                 self.setup_pending = false;
@@ -401,11 +537,7 @@ impl ApplicationState {
                 self.request_scan_target_persistence(ScanTarget::All);
             }
             ApplicationAction::RequestCustomPicker => {
-                if self.requires_setup()
-                    || self.is_busy()
-                    || self.custom_picker_pending
-                    || self.pending_scan_target.is_some()
-                {
+                if self.requires_setup() || self.scan_controls_disabled() {
                     return;
                 }
                 self.custom_picker_pending = true;
@@ -439,7 +571,7 @@ impl ApplicationState {
                 self.set_status_error(format!("The scan target could not be saved: {message}"));
             }
             ApplicationAction::SwitchMode(mode) => {
-                if mode == self.active_mode {
+                if mode == self.active_mode || self.scan_controls_disabled() {
                     return;
                 }
                 self.active_mode = mode;
@@ -540,10 +672,10 @@ impl ApplicationState {
                     .cloned();
             }
             ApplicationAction::RequestFullRescan => {
-                self.start_full_scan(ScanKind::Full);
+                self.request_full_scan(ScanKind::Full);
             }
             ApplicationAction::RequestFolderRescan => {
-                if self.requires_setup() || self.is_busy() {
+                if self.requires_setup() || self.scan_controls_disabled() {
                     return;
                 }
                 let Some(parent) = self
@@ -558,7 +690,39 @@ impl ApplicationState {
                     mode: self.active_mode,
                     scopes: vec![ScanScope::Recursive(parent)],
                 };
-                self.begin_scan(request, ScanKind::SelectedFolder);
+                self.request_scan(request, ScanKind::SelectedFolder, None);
+            }
+            ApplicationAction::RequestScan(request, kind, filter_target) => {
+                self.request_scan(request, kind, filter_target);
+            }
+            ApplicationAction::ConfirmStandardScan => {
+                let Some(request) = self.pending_scan.take() else {
+                    return;
+                };
+                let Some(kind) = self.pending_scan_kind.take() else {
+                    self.pending_scan_filter_target = None;
+                    self.set_status_error("The pending scan confirmation is incomplete.");
+                    return;
+                };
+                let filter_target = self.pending_scan_filter_target.take();
+                self.queue_scan_start(request, kind, filter_target);
+            }
+            ApplicationAction::ConfirmAdminScan => {
+                let Some(request) = self.pending_scan.take() else {
+                    return;
+                };
+                self.pending_scan_kind = None;
+                self.pending_scan_filter_target = None;
+                self.admin_relaunch_pending = true;
+                self.effects
+                    .push(ApplicationEffect::RelaunchAdmin(request));
+                self.set_status("Requesting Administrator permission for this scan...");
+            }
+            ApplicationAction::CancelScanPrompt => {
+                self.pending_scan = None;
+                self.pending_scan_kind = None;
+                self.pending_scan_filter_target = None;
+                self.set_status("Scan confirmation cancelled; no scan was started.");
             }
             ApplicationAction::OpenSelectedFile => {
                 self.start_selected_repair(RepairAction::OpenFile);
@@ -570,7 +734,7 @@ impl ApplicationState {
                 self.start_selected_repair(RepairAction::OpenContainingFolder);
             }
             ApplicationAction::OpenFilterFolder => {
-                if self.requires_setup() || self.is_busy() {
+                if self.requires_setup() || self.scan_controls_disabled() {
                     return;
                 }
                 let Some(folder) = self.parent_filter.clone() else {
@@ -590,32 +754,20 @@ impl ApplicationState {
             }
             ApplicationAction::ToggleTreeFolder(path) => self.toggle_folder_expanded(&path),
             ApplicationAction::SetResultsView(view) => self.results_view = view,
-            ApplicationAction::RequestAdminRelaunch => {
-                if self.admin_status == AdminStatus::Elevated || self.close_after_relaunch {
-                    return;
-                }
-                if self.is_busy() {
-                    self.set_status_error(
-                        "Wait for the current scan or open action to finish before relaunching.",
-                    );
-                    return;
-                }
-                self.effects.push(ApplicationEffect::RelaunchAdmin);
-                self.set_status("Requesting administrator permission...");
-            }
             ApplicationAction::AdminRelaunchSucceeded => {
+                self.admin_relaunch_pending = false;
                 self.close_after_relaunch = true;
-                self.set_status("Shiori is restarting as Administrator; this window will close.");
+                self.set_status("The elevated scan is starting; this window will close.");
             }
             ApplicationAction::AdminRelaunchCancelled => {
+                self.admin_relaunch_pending = false;
                 self.set_status(
-                    "Administrator relaunch was cancelled; Shiori continues without elevation.",
+                    "UAC was cancelled; Shiori continues without starting the scan.",
                 );
             }
             ApplicationAction::AdminRelaunchFailed(message) => {
-                self.set_status_error(format!(
-                    "Shiori could not relaunch as Administrator: {message}"
-                ));
+                self.admin_relaunch_pending = false;
+                self.set_status_error(format!("The elevated scan could not start: {message}"));
             }
             ApplicationAction::RequestCancellation => {
                 let Some(job) = self.active_job.as_mut() else {
@@ -657,49 +809,8 @@ impl ApplicationState {
         }
     }
 
-    fn start_full_scan(&mut self, kind: ScanKind) {
-        if self.requires_setup() || self.is_busy() {
-            return;
-        }
-        if self.selected_drives.is_empty() {
-            self.set_status_error("Select and save at least one drive before scanning.");
-            return;
-        }
-        let request = ScanRequest {
-            mode: self.active_mode,
-            scopes: self
-                .selected_drives
-                .iter()
-                .cloned()
-                .map(ScanScope::Recursive)
-                .collect(),
-        };
-        self.begin_scan(request, kind);
-    }
-
-    fn begin_scan(&mut self, request: ScanRequest, kind: ScanKind) {
-        if self.is_busy() {
-            return;
-        }
-        self.active_job = Some(ActiveJob::Scan {
-            mode: request.mode,
-            kind,
-            count: 0,
-            current_directory: None,
-            cancel_requested: false,
-        });
-        self.warning_messages.clear();
-        self.warning_overflow = 0;
-        self.status_is_error = false;
-        self.status_message = format!(
-            "Scanning {} mode with the previous live results still available...",
-            mode_label(request.mode)
-        );
-        self.effects.push(ApplicationEffect::StartScan(request));
-    }
-
     fn start_selected_repair(&mut self, action: RepairAction) {
-        if self.requires_setup() || self.is_busy() {
+        if self.requires_setup() || self.scan_controls_disabled() {
             return;
         }
         let Some(selection) = self.selection.as_ref() else {
@@ -719,7 +830,7 @@ impl ApplicationState {
     }
 
     fn start_repair(&mut self, request: RepairRequest) {
-        if self.requires_setup() || self.is_busy() {
+        if self.requires_setup() || self.scan_controls_disabled() {
             return;
         }
         self.active_job = Some(ActiveJob::Repair {
@@ -883,19 +994,74 @@ impl App {
         let mut app = match startup {
             StartupState::Failed(message) => Self::startup_failed(Some(message), None),
             StartupState::Ready(database_path) => match load_index_state(&database_path) {
-                Ok((index, state)) => Self {
-                    startup_error: None,
-                    database_path: Some(database_path),
-                    index: Some(index),
-                    state,
-                    scan_receiver: None,
-                    repair_receiver: None,
-                    picker_receiver: None,
-                    active_cancel: None,
-                    close_requested: false,
-                },
+                Ok((index, state)) => {
+                    Self::from_loaded(database_path, index, state, admin_status.clone())
+                }
                 Err(message) => Self::startup_failed(Some(message), Some(database_path)),
             },
+            StartupState::ContinueScan {
+                database_path,
+                token,
+                requester_sid,
+                process_sid,
+            } => {
+                if admin_status != AdminStatus::Elevated {
+                    Self::startup_failed(
+                        Some(
+                            "The elevated scan handoff was rejected because this process is not running as Administrator."
+                                .to_owned(),
+                        ),
+                        Some(database_path),
+                    )
+                } else {
+                    match load_index_state(&database_path) {
+                        Ok((mut index, mut state)) => {
+                            match index.consume_scan_handoff(
+                                &token,
+                                &requester_sid,
+                                &process_sid,
+                            ) {
+                                Ok(request) => {
+                                    let filter_target = match (
+                                        &state.scan_target,
+                                        request.scopes.as_slice(),
+                                    ) {
+                                        (
+                                            ScanTarget::Custom(target),
+                                            [ScanScope::Recursive(path)],
+                                        ) if same_path(target, path) => {
+                                            Some(ScanTarget::Custom(path.clone()))
+                                        }
+                                        _ => None,
+                                    };
+                                    state.active_mode = request.mode;
+                                    let mut app = Self::from_loaded(
+                                        database_path,
+                                        index,
+                                        state,
+                                        admin_status.clone(),
+                                    );
+                                    app.dispatch(ApplicationAction::RequestScan(
+                                        request,
+                                        ScanKind::Full,
+                                        filter_target,
+                                    ));
+                                    app
+                                }
+                                Err(error) => Self::startup_failed(
+                                    Some(format!(
+                                        "The elevated scan handoff could not be validated: {error}"
+                                    )),
+                                    Some(database_path),
+                                ),
+                            }
+                        }
+                        Err(message) => {
+                            Self::startup_failed(Some(message), Some(database_path))
+                        }
+                    }
+                }
+            }
         };
         if let AdminStatus::Unknown(message) = &admin_status {
             app.state.set_status_error(format!(
@@ -904,9 +1070,29 @@ impl App {
         }
         app.state.admin_status = admin_status;
         if app.startup_error.is_none() {
-            app.refresh_query_if_needed();
+            let _ = app.refresh_query_if_needed();
         }
         app
+    }
+
+    fn from_loaded(
+        database_path: PathBuf,
+        index: Index,
+        mut state: ApplicationState,
+        admin_status: AdminStatus,
+    ) -> Self {
+        state.admin_status = admin_status;
+        Self {
+            startup_error: None,
+            database_path: Some(database_path),
+            index: Some(index),
+            state,
+            scan_receiver: None,
+            repair_receiver: None,
+            picker_receiver: None,
+            active_cancel: None,
+            close_requested: false,
+        }
     }
 
     fn startup_failed(message: Option<String>, database_path: Option<PathBuf>) -> Self {
@@ -927,7 +1113,7 @@ impl App {
         self.state.reduce(action);
         let effects = std::mem::take(&mut self.state.effects);
         self.execute_effects(effects);
-        self.refresh_query_if_needed();
+        let _ = self.refresh_query_if_needed();
     }
 
     fn execute_effects(&mut self, effects: Vec<ApplicationEffect>) {
@@ -961,24 +1147,87 @@ impl App {
                     let follow_up_effects = std::mem::take(&mut self.state.effects);
                     self.execute_effects(follow_up_effects);
                 }
-                ApplicationEffect::StartScan(request) => self.start_scan_worker(request),
+                ApplicationEffect::StartScan { request, kind } => {
+                    self.state.scan_start_pending = false;
+                    let query_error = self.refresh_query_if_needed();
+                    self.state.begin_scan(request, kind);
+                    if let Some(message) = query_error {
+                        self.state.set_status_error(format!(
+                            "The scan started, but the filtered results could not refresh: {message}"
+                        ));
+                    }
+                    let follow_up_effects = std::mem::take(&mut self.state.effects);
+                    self.execute_effects(follow_up_effects);
+                }
+                ApplicationEffect::SpawnScan(request) => self.start_scan_worker(request),
                 ApplicationEffect::StartRepair(request) => self.start_repair_worker(request),
                 ApplicationEffect::CancelWorker => {
                     if let Some(cancel) = self.active_cancel.as_ref() {
                         cancel.store(true, Ordering::SeqCst);
                     }
                 }
-                ApplicationEffect::RelaunchAdmin => {
-                    let follow_up = match relaunch_as_admin() {
-                        Ok(()) => ApplicationAction::AdminRelaunchSucceeded,
-                        Err(error) if is_uac_cancelled(&error) => {
-                            ApplicationAction::AdminRelaunchCancelled
-                        }
-                        Err(error) => ApplicationAction::AdminRelaunchFailed(error.to_string()),
-                    };
+                ApplicationEffect::RelaunchAdmin(request) => {
+                    let follow_up = self.launch_elevated_scan(request);
                     self.state.reduce(follow_up);
                     let follow_up_effects = std::mem::take(&mut self.state.effects);
                     self.execute_effects(follow_up_effects);
+                }
+            }
+        }
+    }
+
+    fn launch_elevated_scan(&mut self, request: ScanRequest) -> ApplicationAction {
+        let requester_sid = match current_user_sid() {
+            Ok(sid) => sid,
+            Err(error) => {
+                return ApplicationAction::AdminRelaunchFailed(format!(
+                    "the current Windows user SID could not be read: {error}"
+                ));
+            }
+        };
+        let token = match new_scan_handoff_token() {
+            Ok(token) => token,
+            Err(error) => {
+                return ApplicationAction::AdminRelaunchFailed(format!(
+                    "a one-time handoff token could not be generated: {error}"
+                ));
+            }
+        };
+        let save_result = match self.index.as_mut() {
+            Some(index) => index
+                .save_scan_handoff(&token, &requester_sid, &request)
+                .map_err(|error| error.to_string()),
+            None => Err("the local index is unavailable".to_owned()),
+        };
+        if let Err(message) = save_result {
+            return ApplicationAction::AdminRelaunchFailed(format!(
+                "the scan handoff could not be saved: {message}"
+            ));
+        }
+
+        match relaunch_as_admin(&token, &requester_sid) {
+            Ok(()) => ApplicationAction::AdminRelaunchSucceeded,
+            Err(error) => {
+                let cancelled = is_uac_cancelled(&error);
+                let failure = if cancelled {
+                    "UAC was cancelled".to_owned()
+                } else {
+                    format!("UAC launch failed: {error}")
+                };
+                let cleanup = match self.index.as_mut() {
+                    Some(index) => match index.discard_scan_handoff(&token) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err("the pending handoff token was not found".to_owned()),
+                        Err(error) => Err(error.to_string()),
+                    },
+                    None => Err("the local index is unavailable".to_owned()),
+                };
+                match (cancelled, cleanup) {
+                    (true, Ok(())) => ApplicationAction::AdminRelaunchCancelled,
+                    (false, Ok(())) => ApplicationAction::AdminRelaunchFailed(failure),
+                    (_, Err(cleanup_error)) => ApplicationAction::AdminRelaunchFailed(format!(
+                        "{failure}; pending handoff cleanup failed: {cleanup_error}"
+                    )),
                 }
             }
         }
@@ -1041,10 +1290,11 @@ impl App {
         let _worker = spawn_repair(request, database_path, sender, cancel);
     }
 
-    fn refresh_query_if_needed(&mut self) {
+    fn refresh_query_if_needed(&mut self) -> Option<String> {
         if self.state.is_busy() {
-            return;
+            return None;
         }
+        let mut failure = None;
         for _ in 0..2 {
             if !self.state.query_dirty {
                 break;
@@ -1056,11 +1306,14 @@ impl App {
             };
             match result {
                 Ok(page) => self.state.reduce(ApplicationAction::PageLoaded(page)),
-                Err(message) => self
-                    .state
-                    .reduce(ApplicationAction::PageLoadFailed(message)),
+                Err(message) => {
+                    failure = Some(message.clone());
+                    self.state
+                        .reduce(ApplicationAction::PageLoadFailed(message));
+                }
             }
         }
+        failure
     }
 
     fn drain_worker_messages(&mut self, context: &egui::Context) {
@@ -1237,26 +1490,50 @@ fn draw_top_bar(
             ui.separator();
             for mode in [Mode::Media, Mode::Docs] {
                 if ui
-                    .selectable_label(state.active_mode == mode, mode_label(mode))
+                    .add_enabled_ui(!state.scan_controls_disabled(), |ui| {
+                        ui.selectable_label(state.active_mode == mode, mode_label(mode))
+                    })
+                    .inner
                     .clicked()
                 {
                     actions.push(ApplicationAction::SwitchMode(mode));
                 }
             }
         }
-        if state.admin_status != AdminStatus::Elevated
-            && ui
-                .add_enabled(
-                    !state.is_busy() && !state.close_after_relaunch,
-                    egui::Button::new("Relaunch as Administrator"),
-                )
-                .on_hover_text("Restart Shiori with Administrator rights through UAC.")
-                .clicked()
-        {
-            actions.push(ApplicationAction::RequestAdminRelaunch);
-        }
         draw_admin_status(ui, &state.admin_status);
     });
+}
+
+fn draw_scan_confirmation(
+    context: &egui::Context,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    if state.pending_scan.is_none() {
+        return;
+    }
+
+    let mut open = true;
+    egui::Window::new("Confirm scan")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .open(&mut open)
+        .show(context, |ui| {
+            ui.label("Choose how to run this scan:");
+            if ui.button("Full Scan (Administrator)").clicked() {
+                actions.push(ApplicationAction::ConfirmAdminScan);
+            }
+            if ui.button("Standard Scan").clicked() {
+                actions.push(ApplicationAction::ConfirmStandardScan);
+            }
+            if ui.button("Cancel").clicked() {
+                actions.push(ApplicationAction::CancelScanPrompt);
+            }
+        });
+    if !open {
+        actions.push(ApplicationAction::CancelScanPrompt);
+    }
 }
 
 fn draw_admin_status(ui: &mut egui::Ui, status: &AdminStatus) {
@@ -1535,7 +1812,7 @@ fn draw_scan_filter_bar(
             .on_hover_text(folder_label);
         if ui
             .add_enabled(
-                state.selection.is_some() && !state.is_busy(),
+                state.selection.is_some() && !state.scan_controls_disabled(),
                 egui::Button::new("Use selected folder"),
             )
             .clicked()
@@ -1551,7 +1828,7 @@ fn draw_scan_filter_bar(
         if state.parent_filter.is_some() {
             if ui
                 .add_enabled(
-                    !state.is_busy(),
+                    !state.scan_controls_disabled(),
                     egui::Button::new("Open folder"),
                 )
                 .clicked()
@@ -1567,9 +1844,7 @@ fn draw_scan_filter_bar(
         }
 
         ui.separator();
-        let target_controls_enabled = !state.is_busy()
-            && !state.custom_picker_pending
-            && state.pending_scan_target.is_none();
+        let target_controls_enabled = !state.scan_controls_disabled();
         if ui
             .add_enabled_ui(target_controls_enabled, |ui| {
                 ui.selectable_label(
@@ -1617,10 +1892,11 @@ fn draw_scan_filter_bar(
             }
         } else if ui
             .add_enabled(
-                !state.is_busy()
-                    && !state.custom_picker_pending
-                    && state.pending_scan_target.is_none()
-                    && !state.selected_drives.is_empty(),
+                !state.scan_controls_disabled()
+                    && match &state.scan_target {
+                        ScanTarget::All => !state.available_drives.is_empty(),
+                        ScanTarget::Custom(_) => true,
+                    },
                 egui::Button::new(if state.mode_scanned(state.active_mode) {
                     "Rescan"
                 } else {
@@ -1635,7 +1911,7 @@ fn draw_scan_filter_bar(
         if ui
             .add_enabled(
                 state.selection.is_some()
-                    && !state.is_busy()
+                    && !state.scan_controls_disabled()
                     && state.pending_scan_target.is_none(),
                 egui::Button::new("Rescan selected folder"),
             )
@@ -1663,7 +1939,7 @@ fn draw_worker_controls(
             ..
         }) => {
             let scope = match kind {
-                ScanKind::Full => "selected drives",
+                ScanKind::Full => "scan target and descendants",
                 ScanKind::SelectedFolder => "selected folder and descendants",
             };
             ui.label(format!(
@@ -1738,7 +2014,7 @@ fn draw_results_toolbar(
         }
 
         ui.separator();
-        let can_open = state.selection.is_some() && !state.is_busy();
+        let can_open = state.selection.is_some() && !state.scan_controls_disabled();
         if ui
             .add_enabled(can_open, egui::Button::new("Open"))
             .on_hover_text("Open with the default app; falls back to Open with… if none is set.")
@@ -1993,17 +2269,23 @@ impl eframe::App for App {
             );
         });
         egui::CentralPanel::default().show(context, |ui| {
-            if let Some(message) = &self.startup_error {
-                ui.heading("Initialization failed");
-                ui.colored_label(ERROR_COLOR, message.as_str());
-                return;
-            }
-            if self.state.requires_setup() {
-                draw_setup(ui, &self.state, &mut actions);
-            } else {
-                draw_main(ui, &self.state, &mut actions);
-            }
+            ui.add_enabled_ui(
+                self.state.pending_scan.is_none() && !self.state.admin_relaunch_pending,
+                |ui| {
+                    if let Some(message) = &self.startup_error {
+                        ui.heading("Initialization failed");
+                        ui.colored_label(ERROR_COLOR, message.as_str());
+                        return;
+                    }
+                    if self.state.requires_setup() {
+                        draw_setup(ui, &self.state, &mut actions);
+                    } else {
+                        draw_main(ui, &self.state, &mut actions);
+                    }
+                },
+            );
         });
+        draw_scan_confirmation(context, &self.state, &mut actions);
 
         let has_actions = !actions.is_empty();
         for action in actions {
@@ -2062,8 +2344,19 @@ mod tests {
 
     fn initialized_state(mode: Mode) -> ApplicationState {
         let mut state = ApplicationState::new(true, drives(), drives(), [true, false]);
+        state.admin_status = AdminStatus::Elevated;
         state.reduce(ApplicationAction::SwitchMode(mode));
         state
+    }
+
+    fn activate_queued_scan(state: &mut ApplicationState) {
+        let Some(ApplicationEffect::StartScan { request, kind }) = state.effects.first().cloned()
+        else {
+            panic!("the reducer did not queue a scan");
+        };
+        state.effects.clear();
+        state.scan_start_pending = false;
+        state.begin_scan(request, kind);
     }
 
     #[test]
@@ -2098,7 +2391,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_confirmation_starts_only_the_active_mode() {
+    fn setup_confirmation_persists_consent_before_opening_the_scan_prompt() {
         let mut state = ApplicationState::new(false, Vec::new(), drives(), [false, false]);
         state.reduce(ApplicationAction::SetSetupConsent(true));
         state.reduce(ApplicationAction::ToggleDriveSelection(
@@ -2111,24 +2404,188 @@ mod tests {
 
         assert!(state.consent_given);
         assert_eq!(state.active_mode, Mode::Docs);
-        let Some(ApplicationEffect::StartScan(request)) = state.effects.first() else {
-            panic!("setup persistence did not request a scan");
-        };
+        assert_eq!(state.pending_scan_kind, Some(ScanKind::Full));
+        let request = state.pending_scan.as_ref().unwrap();
         assert_eq!(request.mode, Mode::Docs);
         assert_eq!(
             request.scopes,
-            vec![ScanScope::Recursive(drives()[0].clone())]
+            drives()
+                .into_iter()
+                .map(ScanScope::Recursive)
+                .collect::<Vec<_>>()
         );
+        assert!(state.effects.is_empty());
+        assert!(!state.is_busy());
+
+        state.reduce(ApplicationAction::ConfirmStandardScan);
+        assert!(matches!(
+            state.effects.as_slice(),
+            [ApplicationEffect::StartScan { request, .. }] if request.mode == Mode::Docs
+        ));
         assert_eq!(
             state.active_job,
-            Some(ActiveJob::Scan {
-                mode: Mode::Docs,
-                kind: ScanKind::Full,
-                count: 0,
-                current_directory: None,
-                cancel_requested: false,
-            })
+            None
         );
+        assert!(state.scan_start_pending);
+    }
+
+    #[test]
+    fn standard_scan_and_rescan_wait_for_confirmation_for_both_modes() {
+        for (mode, scanned) in [(Mode::Media, false), (Mode::Docs, true)] {
+            let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
+            state.active_mode = mode;
+            state.mode_scan_state[super::mode_index(mode)] = scanned;
+            state.admin_status = AdminStatus::Standard;
+            state.reduce(ApplicationAction::RequestFullRescan);
+
+            assert!(state.effects.is_empty());
+            assert!(!state.is_busy());
+            assert_eq!(state.pending_scan.as_ref().unwrap().mode, mode);
+            assert_eq!(state.pending_scan_kind, Some(ScanKind::Full));
+
+            let expected = state.pending_scan.clone().unwrap();
+            state.reduce(ApplicationAction::ConfirmStandardScan);
+            assert!(matches!(
+                state.effects.as_slice(),
+                [ApplicationEffect::StartScan { request, kind: ScanKind::Full }]
+                    if request == &expected
+            ));
+            assert!(state.scan_start_pending);
+            assert!(state.pending_scan.is_none());
+        }
+    }
+
+    #[test]
+    fn elevated_scan_starts_without_a_confirmation_prompt_for_each_mode() {
+        for mode in [Mode::Media, Mode::Docs] {
+            let mut state = initialized_state(mode);
+            let expected = ScanRequest {
+                mode,
+                scopes: drives()
+                    .into_iter()
+                    .map(ScanScope::Recursive)
+                    .collect(),
+            };
+
+            state.reduce(ApplicationAction::RequestFullRescan);
+
+            assert!(state.pending_scan.is_none());
+            assert!(matches!(
+                state.effects.as_slice(),
+                [ApplicationEffect::StartScan { request, kind: ScanKind::Full }]
+                    if request == &expected
+            ));
+            assert!(state.scan_start_pending);
+        }
+    }
+
+    #[test]
+    fn cancelling_scan_confirmation_drops_the_frozen_request_without_starting() {
+        let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
+        state.admin_status = AdminStatus::Standard;
+        state.reduce(ApplicationAction::RequestFullRescan);
+        assert!(state.pending_scan.is_some());
+
+        state.reduce(ApplicationAction::CancelScanPrompt);
+
+        assert!(state.pending_scan.is_none());
+        assert!(state.pending_scan_kind.is_none());
+        assert!(state.effects.is_empty());
+        assert!(!state.is_busy());
+    }
+
+    #[test]
+    fn unknown_privilege_status_refuses_to_start_a_scan() {
+        let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
+        state.admin_status = AdminStatus::Unknown("injected".to_owned());
+
+        state.reduce(ApplicationAction::RequestFullRescan);
+
+        assert!(state.pending_scan.is_none());
+        assert!(state.effects.is_empty());
+        assert!(!state.is_busy());
+        assert!(state.status_is_error);
+        assert!(state.status_message.contains("injected"));
+    }
+
+    #[test]
+    fn custom_target_filters_and_pagination_change_only_when_scan_is_confirmed() {
+        let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
+        state.admin_status = AdminStatus::Standard;
+        state.scan_target = ScanTarget::Custom(PathBuf::from(r"C:\Photos"));
+        state.drive_filter = Some(drives()[1].clone());
+        state.parent_filter = Some(PathBuf::from(r"D:\Old"));
+        state.page_index = 4;
+        let expected = ScanRequest {
+            mode: Mode::Media,
+            scopes: vec![ScanScope::Recursive(PathBuf::from(r"C:\Photos"))],
+        };
+
+        state.reduce(ApplicationAction::RequestFullRescan);
+        assert_eq!(state.pending_scan, Some(expected.clone()));
+        assert_eq!(state.drive_filter, Some(drives()[1].clone()));
+        assert_eq!(state.parent_filter, Some(PathBuf::from(r"D:\Old")));
+        assert_eq!(state.page_index, 4);
+
+        state.reduce(ApplicationAction::ConfirmStandardScan);
+        assert_eq!(state.drive_filter, Some(drives()[0].clone()));
+        assert_eq!(state.parent_filter, Some(PathBuf::from(r"C:\Photos")));
+        assert_eq!(state.page_index, 0);
+        assert!(state.query_dirty);
+        assert!(matches!(
+            state.effects.as_slice(),
+            [ApplicationEffect::StartScan { request, .. }] if request == &expected
+        ));
+    }
+
+    #[test]
+    fn all_drive_scan_keeps_the_existing_result_filters() {
+        let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
+        state.admin_status = AdminStatus::Standard;
+        state.drive_filter = Some(drives()[0].clone());
+        state.parent_filter = Some(PathBuf::from(r"C:\Photos"));
+        state.page_index = 3;
+        state.query_dirty = false;
+
+        state.reduce(ApplicationAction::RequestFullRescan);
+        state.reduce(ApplicationAction::ConfirmStandardScan);
+
+        assert_eq!(state.drive_filter, Some(drives()[0].clone()));
+        assert_eq!(state.parent_filter, Some(PathBuf::from(r"C:\Photos")));
+        assert_eq!(state.page_index, 3);
+        assert!(!state.query_dirty);
+    }
+
+    #[test]
+    fn selected_folder_rescan_uses_the_same_standard_scan_confirmation() {
+        let mut state = ApplicationState::new(true, drives(), drives(), [true, false]);
+        state.admin_status = AdminStatus::Standard;
+        let selected = entry(r"C:\Photos\Trip\photo.jpg", Mode::Media, Category::Image);
+        state.reduce(ApplicationAction::PageLoaded(QueryPage {
+            entries: vec![selected.clone()],
+            total: 1,
+        }));
+        state.reduce(ApplicationAction::SelectResult(selected.full_path));
+
+        state.reduce(ApplicationAction::RequestFolderRescan);
+
+        let request = ScanRequest {
+            mode: Mode::Media,
+            scopes: vec![ScanScope::Recursive(PathBuf::from(r"C:\Photos\Trip"))],
+        };
+        assert_eq!(state.pending_scan, Some(request.clone()));
+        assert_eq!(state.pending_scan_kind, Some(ScanKind::SelectedFolder));
+        assert!(state.effects.is_empty());
+
+        state.reduce(ApplicationAction::ConfirmStandardScan);
+
+        assert!(matches!(
+            state.effects.as_slice(),
+            [ApplicationEffect::StartScan {
+                request: started,
+                kind: ScanKind::SelectedFolder
+            }] if started == &request
+        ));
     }
 
     #[test]
@@ -2202,6 +2659,7 @@ mod tests {
             total: 1,
         }));
         state.reduce(ApplicationAction::RequestFullRescan);
+        activate_queued_scan(&mut state);
         let original_page = state.results.clone();
         state.reduce(ApplicationAction::SetSearch("photo".to_owned()));
 
@@ -2226,6 +2684,7 @@ mod tests {
             total: 1,
         }));
         state.reduce(ApplicationAction::RequestFullRescan);
+        activate_queued_scan(&mut state);
         state.reduce(ApplicationAction::RequestCancellation);
         assert!(matches!(
             state.effects.as_slice(),
@@ -2237,6 +2696,7 @@ mod tests {
         assert_eq!(state.results, vec![result.clone()]);
 
         state.reduce(ApplicationAction::RequestFullRescan);
+        activate_queued_scan(&mut state);
         state.reduce(ApplicationAction::ScanEvent(ScanEvent::Failed(
             "database unavailable".to_owned(),
         )));
@@ -2255,6 +2715,7 @@ mod tests {
             total: 1,
         }));
         state.reduce(ApplicationAction::RequestFullRescan);
+        activate_queued_scan(&mut state);
         state.reduce(ApplicationAction::ScanEvent(ScanEvent::Finished(
             ScanResult {
                 mode: Mode::Media,
@@ -2273,7 +2734,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_folder_rescan_is_recursive_while_full_rescan_uses_selected_drives() {
+    fn selected_folder_rescan_is_recursive_while_full_rescan_uses_available_drives() {
         let mut state = initialized_state(Mode::Media);
         let selected = entry(r"C:\Photos\Trip\photo.jpg", Mode::Media, Category::Image);
         state.reduce(ApplicationAction::PageLoaded(QueryPage {
@@ -2285,13 +2746,18 @@ mod tests {
         )));
         state.reduce(ApplicationAction::RequestFolderRescan);
 
-        let Some(ApplicationEffect::StartScan(folder_request)) = state.effects.first() else {
+        let Some(ApplicationEffect::StartScan {
+            request: folder_request,
+            ..
+        }) = state.effects.first()
+        else {
             panic!("selected-folder rescan did not request a scan");
         };
         assert_eq!(
             folder_request.scopes,
             vec![ScanScope::Recursive(PathBuf::from(r"C:\Photos\Trip"))]
         );
+        activate_queued_scan(&mut state);
 
         state.reduce(ApplicationAction::ScanEvent(ScanEvent::Finished(
             ScanResult {
@@ -2303,7 +2769,11 @@ mod tests {
             },
         )));
         state.reduce(ApplicationAction::RequestFullRescan);
-        let Some(ApplicationEffect::StartScan(full_request)) = state.effects.first() else {
+        let Some(ApplicationEffect::StartScan {
+            request: full_request,
+            ..
+        }) = state.effects.first()
+        else {
             panic!("full rescan did not request a scan");
         };
         assert_eq!(
@@ -2334,7 +2804,7 @@ mod tests {
         assert!(state.effects.is_empty());
         state.reduce(ApplicationAction::OpenSelectedFile);
         assert!(state.effects.is_empty());
-        assert!(state.is_busy());
+        assert!(state.scan_controls_disabled());
     }
 
     #[test]
@@ -2599,39 +3069,45 @@ mod tests {
     }
 
     #[test]
-    fn admin_relaunch_is_requested_only_when_standard_and_idle() {
-        let mut state = initialized_state(Mode::Media);
-        state.admin_status = AdminStatus::Elevated;
-        state.reduce(ApplicationAction::RequestAdminRelaunch);
-        assert!(state.effects.is_empty());
-
+    fn administrator_choice_carries_the_frozen_scan_request() {
+        let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
         state.admin_status = AdminStatus::Standard;
         state.reduce(ApplicationAction::RequestFullRescan);
-        state.reduce(ApplicationAction::RequestAdminRelaunch);
-        assert!(state.effects.is_empty());
-        assert!(state.status_is_error);
-        state.reduce(ApplicationAction::ScanEvent(ScanEvent::Cancelled));
+        let request = state.pending_scan.clone().unwrap();
 
-        state.reduce(ApplicationAction::RequestAdminRelaunch);
-        assert_eq!(state.effects, vec![ApplicationEffect::RelaunchAdmin]);
+        state.reduce(ApplicationAction::ConfirmAdminScan);
+
+        assert_eq!(
+            state.effects,
+            vec![ApplicationEffect::RelaunchAdmin(request)]
+        );
+        assert!(state.admin_relaunch_pending);
+        assert!(state.pending_scan.is_none());
     }
 
     #[test]
-    fn admin_relaunch_outcomes_close_only_after_success() {
-        let mut state = initialized_state(Mode::Media);
+    fn admin_relaunch_outcomes_close_only_after_the_elevated_process_starts() {
+        let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
+        state.admin_status = AdminStatus::Standard;
+        state.reduce(ApplicationAction::RequestFullRescan);
+        state.reduce(ApplicationAction::ConfirmAdminScan);
         state.reduce(ApplicationAction::AdminRelaunchCancelled);
         assert!(!state.close_after_relaunch);
         assert!(!state.status_is_error);
+        assert!(!state.admin_relaunch_pending);
 
+        state.reduce(ApplicationAction::RequestFullRescan);
+        state.reduce(ApplicationAction::ConfirmAdminScan);
         state.reduce(ApplicationAction::AdminRelaunchFailed("denied".to_owned()));
         assert!(!state.close_after_relaunch);
         assert!(state.status_is_error);
         assert!(state.status_message.contains("denied"));
 
+        state.reduce(ApplicationAction::RequestFullRescan);
+        state.reduce(ApplicationAction::ConfirmAdminScan);
         state.reduce(ApplicationAction::AdminRelaunchSucceeded);
         assert!(state.close_after_relaunch);
-        state.reduce(ApplicationAction::RequestAdminRelaunch);
-        assert!(state.effects.is_empty());
+        assert!(!state.admin_relaunch_pending);
     }
 
     #[test]

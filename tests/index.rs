@@ -10,7 +10,7 @@ use shiori::paths::ascii_fold_key;
 use shiori::paths::{
     compare_paths, drive_root, encode_os_str, encode_path, path_key, PathRelation,
 };
-use shiori::scanner::{Category, Entry, Mode, ScanResult};
+use shiori::scanner::{Category, Entry, Mode, ScanRequest, ScanResult, ScanScope};
 
 fn drive_for(_path: &Path) -> PathBuf {
     #[cfg(windows)]
@@ -187,6 +187,182 @@ fn persists_scan_target_without_overwriting_other_settings_and_rejects_malformed
         drop(connection);
         assert!(Index::open(&database).unwrap().scan_target().is_err());
     }
+}
+
+#[test]
+fn scan_handoff_round_trips_scopes_without_overwriting_user_settings_or_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let selected_drive = drive_for(directory.path());
+    let media_file = directory.path().join("Photo.jpg");
+    let custom_target = shiori::scan_target::ScanTarget::Custom(directory.path().join("Saved"));
+    let requester_sid = "S-1-5-21-11-22-33-1001";
+    let token = "a".repeat(64);
+    let request = ScanRequest {
+        mode: Mode::Docs,
+        scopes: vec![
+            ScanScope::Recursive(selected_drive.clone()),
+            ScanScope::Recursive(directory.path().join("SecondRoot")),
+            ScanScope::Recursive(directory.path().join("Photos-旅行")),
+        ],
+    };
+
+    let mut index = Index::open(&database).unwrap();
+    index.set_consent_and_selected_drives(true, &[selected_drive.clone()]).unwrap();
+    index.set_scan_target(&custom_target).unwrap();
+    index
+        .reconcile(scanned(
+            Mode::Media,
+            vec![entry(&media_file, Mode::Media, Category::Image, 1)],
+            vec![directory.path().to_path_buf()],
+        ))
+        .unwrap();
+
+    index
+        .save_scan_handoff(&token, requester_sid, &request)
+        .unwrap();
+    assert_eq!(
+        index
+            .consume_scan_handoff(&token, requester_sid, requester_sid)
+            .unwrap(),
+        request
+    );
+    assert!(index
+        .consume_scan_handoff(&token, requester_sid, requester_sid)
+        .is_err());
+    assert!(index.consent_given().unwrap());
+    assert_eq!(index.selected_drives().unwrap(), vec![selected_drive]);
+    assert_eq!(index.scan_target().unwrap(), Some(custom_target));
+    assert_eq!(index.query(QueryFilter::new(Mode::Media)).unwrap().total, 1);
+}
+
+#[test]
+fn invalid_handoff_token_or_sid_does_not_consume_the_saved_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let requester_sid = "S-1-5-21-11-22-33-1001";
+    let token = "b".repeat(64);
+    let request = ScanRequest {
+        mode: Mode::Media,
+        scopes: vec![ScanScope::Recursive(drive_for(directory.path()))],
+    };
+    let mut index = Index::open(&database).unwrap();
+    index.set_consent_given(true).unwrap();
+    index
+        .save_scan_handoff(&token, requester_sid, &request)
+        .unwrap();
+
+    assert!(index
+        .consume_scan_handoff(&"c".repeat(64), requester_sid, requester_sid)
+        .is_err());
+    assert!(index
+        .consume_scan_handoff(&token, "S-1-5-21-99-88-77-1002", requester_sid)
+        .is_err());
+    assert_eq!(
+        index
+            .consume_scan_handoff(&token, requester_sid, requester_sid)
+            .unwrap(),
+        request
+    );
+}
+
+#[test]
+fn missing_consent_and_malformed_handoffs_are_rejected_without_consumption() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let requester_sid = "S-1-5-21-11-22-33-1001";
+    let token = "d".repeat(64);
+    let request = ScanRequest {
+        mode: Mode::Docs,
+        scopes: vec![ScanScope::Recursive(directory.path().to_path_buf())],
+    };
+    let mut index = Index::open(&database).unwrap();
+    index.set_consent_given(true).unwrap();
+    index
+        .save_scan_handoff(&token, requester_sid, &request)
+        .unwrap();
+    index.set_consent_given(false).unwrap();
+    assert!(index
+        .consume_scan_handoff(&token, requester_sid, requester_sid)
+        .is_err());
+    index.set_consent_given(true).unwrap();
+
+    let key = format!("pending_scan_handoff:{token}");
+    let connection = Connection::open(&database).unwrap();
+    connection
+        .execute(
+            "UPDATE settings SET value = ?1 WHERE key = ?2",
+            params![vec![1u8, 2, 3], &key],
+        )
+        .unwrap();
+    assert!(index
+        .consume_scan_handoff(&token, requester_sid, requester_sid)
+        .is_err());
+    assert!(connection
+        .query_row(
+            "SELECT 1 FROM settings WHERE key = ?1",
+            params![key],
+            |_| Ok(()),
+        )
+        .is_ok());
+}
+
+#[test]
+fn handoff_rejects_direct_and_invalid_recursive_scopes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut index = Index::open(directory.path().join("index.sqlite")).unwrap();
+    index.set_consent_given(true).unwrap();
+    let requester_sid = "S-1-5-21-11-22-33-1001";
+
+    for (token, scope) in [
+        ("e".repeat(64), ScanScope::Direct(directory.path().to_path_buf())),
+        ("f".repeat(64), ScanScope::Recursive(PathBuf::from("relative"))),
+    ] {
+        let request = ScanRequest {
+            mode: Mode::Media,
+            scopes: vec![scope],
+        };
+        assert!(index
+            .save_scan_handoff(&token, requester_sid, &request)
+            .is_err());
+    }
+
+    let request = ScanRequest {
+        mode: Mode::Media,
+        scopes: vec![ScanScope::Recursive(directory.path().to_path_buf())],
+    };
+    assert!(index
+        .save_scan_handoff(&"0".repeat(64), "S-1-5", &request)
+        .is_err());
+}
+
+#[test]
+fn discarding_a_handoff_removes_only_the_exact_token() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut index = Index::open(directory.path().join("index.sqlite")).unwrap();
+    index.set_consent_given(true).unwrap();
+    let requester_sid = "S-1-5-21-11-22-33-1001";
+    let request = ScanRequest {
+        mode: Mode::Media,
+        scopes: vec![ScanScope::Recursive(drive_for(directory.path()))],
+    };
+    let first = "1".repeat(64);
+    let second = "2".repeat(64);
+    index
+        .save_scan_handoff(&first, requester_sid, &request)
+        .unwrap();
+    index
+        .save_scan_handoff(&second, requester_sid, &request)
+        .unwrap();
+
+    assert!(index.discard_scan_handoff(&first).unwrap());
+    assert!(!index.discard_scan_handoff(&first).unwrap());
+    assert_eq!(
+        index
+            .consume_scan_handoff(&second, requester_sid, requester_sid)
+            .unwrap(),
+        request
+    );
 }
 
 #[test]
