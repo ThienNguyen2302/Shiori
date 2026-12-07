@@ -131,6 +131,65 @@ fn persists_entries_settings_and_distinguishes_empty_scan_from_unscanned() {
 }
 
 #[test]
+fn persists_scan_target_without_overwriting_other_settings_and_rejects_malformed_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let custom_target = shiori::scan_target::ScanTarget::Custom(directory.path().join("Photos"));
+    let selected_drive = drive_for(directory.path());
+
+    {
+        let mut index = Index::open(&database).unwrap();
+        assert_eq!(index.scan_target().unwrap(), None);
+        index.set_consent_given(true).unwrap();
+        index
+            .set_selected_drives(std::slice::from_ref(&selected_drive))
+            .unwrap();
+        index.set_scan_target(&custom_target).unwrap();
+    }
+
+    {
+        let mut index = Index::open(&database).unwrap();
+        assert_eq!(index.scan_target().unwrap(), Some(custom_target));
+        index
+            .set_scan_target(&shiori::scan_target::ScanTarget::All)
+            .unwrap();
+    }
+
+    {
+        let index = Index::open(&database).unwrap();
+        assert_eq!(
+            index.scan_target().unwrap(),
+            Some(shiori::scan_target::ScanTarget::All)
+        );
+        assert!(index.consent_given().unwrap());
+        assert_eq!(index.selected_drives().unwrap(), vec![selected_drive]);
+    }
+
+    let mut invalid_custom_relative = vec![1];
+    invalid_custom_relative.extend(encode_path(Path::new("relative")));
+    let mut invalid_custom_parent = vec![1];
+    invalid_custom_parent.extend(encode_path(&directory.path().join("..").join("outside")));
+    for malformed in [
+        vec![0, 1],
+        vec![2],
+        vec![1, 0xff],
+        invalid_custom_relative,
+        invalid_custom_parent,
+    ] {
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('scan_target', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![malformed],
+            )
+            .unwrap();
+        drop(connection);
+        assert!(Index::open(&database).unwrap().scan_target().is_err());
+    }
+}
+
+#[test]
 fn unverified_scan_preserves_scan_state_but_verified_empty_scan_records_it() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("index.sqlite");
@@ -519,10 +578,11 @@ fn ascii_case_variant_entries_deduplicate_to_one_row_with_last_display_path() {
 fn reconciliation_replaces_only_exact_verified_directories_and_preserves_unverified_paths() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let verified = root.join("Verified");
-    let unverified = root.join("Unverified");
-    let sibling = root.join("Verified-old");
+    let verified = root.join("Photos");
+    let unverified = verified.join("Unverified");
+    let sibling = root.join("Photos-old");
     let old_verified = entry(&verified.join("stale.jpg"), Mode::Media, Category::Image, 1);
+    let old_current = entry(&verified.join("fresh.jpg"), Mode::Media, Category::Image, 1);
     let unverified_child = unverified.join("Blocked");
     let old_unverified = entry(
         &unverified_child.join("keep.jpg"),
@@ -536,6 +596,12 @@ fn reconciliation_replaces_only_exact_verified_directories_and_preserves_unverif
         Category::Image,
         1,
     );
+    let old_docs = entry(
+        &verified.join("report.pdf"),
+        Mode::Docs,
+        Category::Document,
+        1,
+    );
     let new_verified = entry(&verified.join("fresh.jpg"), Mode::Media, Category::Image, 2);
 
     let mut index = Index::open(root.join("index.sqlite")).unwrap();
@@ -544,10 +610,18 @@ fn reconciliation_replaces_only_exact_verified_directories_and_preserves_unverif
             Mode::Media,
             vec![
                 old_verified.clone(),
+                old_current,
                 old_unverified.clone(),
                 old_sibling.clone(),
             ],
             vec![verified.clone(), unverified_child.clone(), sibling.clone()],
+        ))
+        .unwrap();
+    index
+        .reconcile(scanned(
+            Mode::Docs,
+            vec![old_docs.clone()],
+            vec![verified.clone()],
         ))
         .unwrap();
 
@@ -559,19 +633,25 @@ fn reconciliation_replaces_only_exact_verified_directories_and_preserves_unverif
     result.unverified_paths.push(unverified_child);
     let report = index.reconcile(result).unwrap();
     assert_eq!(report.preserved_unverified, 1);
-    assert_eq!(report.removed, 1);
+    assert_eq!(report.removed, 2);
 
-    let indexed: Vec<_> = index
+    let indexed_entries = index
         .query(QueryFilter::new(Mode::Media))
         .unwrap()
-        .entries
-        .into_iter()
-        .map(|item| item.full_path)
+        .entries;
+    let indexed: Vec<_> = indexed_entries
+        .iter()
+        .map(|item| item.full_path.clone())
         .collect();
     assert!(indexed.contains(&new_verified.full_path));
+    assert!(indexed_entries.contains(&new_verified));
     assert!(!indexed.contains(&old_verified.full_path));
     assert!(indexed.contains(&old_unverified.full_path));
     assert!(indexed.contains(&old_sibling.full_path));
+    assert_eq!(
+        index.query(QueryFilter::new(Mode::Docs)).unwrap().entries,
+        vec![old_docs]
+    );
 }
 
 #[test]

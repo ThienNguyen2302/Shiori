@@ -5,5 +5,6 @@ pub mod format;
 pub mod index;
 pub mod paths;
 pub mod repair;
+pub mod scan_target;
 pub mod scanner;
 pub mod ui;

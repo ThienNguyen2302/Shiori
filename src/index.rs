@@ -13,6 +13,7 @@ use crate::paths::{
     compare_paths, decode_os_string, decode_path, drive_root, encode_os_str, encode_path,
     is_absolute_path, path_key, path_key_prefix_range, PathRelation,
 };
+use crate::scan_target::{validate_target_path, ScanTarget};
 use crate::scanner::{Category, Entry, Mode, ScanResult};
 
 const SCHEMA_VERSION: i64 = 2;
@@ -513,6 +514,30 @@ impl Index {
         Ok(())
     }
 
+    pub fn scan_target(&self) -> Result<Option<ScanTarget>, IndexError> {
+        let value: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'scan_target'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        value.map(|bytes| decode_scan_target(&bytes)).transpose()
+    }
+
+    pub fn set_scan_target(&mut self, target: &ScanTarget) -> Result<(), IndexError> {
+        let encoded = encode_scan_target(target)?;
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO settings (key, value) VALUES ('scan_target', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![encoded],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn selected_drives(&self) -> Result<Vec<PathBuf>, IndexError> {
         let value: Option<Vec<u8>> = self
             .connection
@@ -583,6 +608,41 @@ fn encode_selected_drives(drives: &[PathBuf]) -> Result<Vec<u8>, IndexError> {
         }
     }
     encode_path_list(&unique)
+}
+
+fn encode_scan_target(target: &ScanTarget) -> Result<Vec<u8>, IndexError> {
+    match target {
+        ScanTarget::All => Ok(vec![0]),
+        ScanTarget::Custom(path) => {
+            validate_target_path(path).map_err(|_| {
+                IndexError::InvalidSettings(
+                    "custom scan target must be absolute and contain no parent components",
+                )
+            })?;
+            let mut bytes = vec![1];
+            bytes.extend(encode_path(path));
+            Ok(bytes)
+        }
+    }
+}
+
+fn decode_scan_target(bytes: &[u8]) -> Result<ScanTarget, IndexError> {
+    match bytes.first() {
+        Some(&0) if bytes.len() == 1 => Ok(ScanTarget::All),
+        Some(&0) => Err(IndexError::InvalidSettings(
+            "all scan target contains trailing data",
+        )),
+        Some(&1) => {
+            let path = decode_path(&bytes[1..]).map_err(|_| IndexError::InvalidPathEncoding)?;
+            validate_target_path(&path).map_err(|_| {
+                IndexError::InvalidSettings(
+                    "custom scan target must be absolute and contain no parent components",
+                )
+            })?;
+            Ok(ScanTarget::Custom(path))
+        }
+        _ => Err(IndexError::InvalidSettings("unknown scan target encoding")),
+    }
 }
 
 fn initialize_schema(connection: &mut Connection) -> Result<(), IndexError> {
