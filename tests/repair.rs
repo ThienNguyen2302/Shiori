@@ -414,8 +414,15 @@ fn missing_file_with_existing_parent_refreshes_only_direct_active_mode_entries()
 
     match outcome {
         RepairOutcome::ParentRefreshed {
-            parent: refreshed, ..
-        } => assert_eq!(refreshed, parent.clone()),
+            parent: refreshed,
+            missing_file,
+            missing_file_removed,
+            ..
+        } => {
+            assert_eq!(refreshed, parent.clone());
+            assert_eq!(missing_file, stale);
+            assert!(missing_file_removed);
+        }
         other => panic!("expected ParentRefreshed, got {other:?}"),
     }
     assert_eq!(
@@ -432,6 +439,82 @@ fn missing_file_with_existing_parent_refreshes_only_direct_active_mode_entries()
         sorted(vec![fresh, nested])
     );
     assert_eq!(indexed_paths(&index, Mode::Docs), vec![document]);
+}
+
+#[test]
+fn parent_refresh_does_not_confirm_a_reappearing_or_unverified_file_as_missing() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let parent = directory.path().join("Photos");
+    let stale = parent.join("gone.jpg");
+    let mut index = Index::open(&database).unwrap();
+    seed(
+        &mut index,
+        scan_result(
+            Mode::Media,
+            vec![entry(&stale, Mode::Media, Category::Image)],
+            vec![parent.clone()],
+        ),
+    );
+    drop(index);
+
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_file(Mode::Media, stale.clone()),
+        &dependencies(
+            Arc::new(StubFileSystem::with(vec![
+                (
+                    stale.clone(),
+                    MetadataResponse::Error(io::ErrorKind::NotFound),
+                ),
+                (parent.clone(), MetadataResponse::Kind(PathKind::Directory)),
+            ])),
+            Arc::new(RecordingLauncher::default()),
+            Arc::new(RecordingScanner::returning(ScanEvent::Finished(
+                scan_result(
+                    Mode::Media,
+                    vec![entry(&stale, Mode::Media, Category::Image)],
+                    vec![parent.clone()],
+                ),
+            ))),
+        ),
+    );
+    assert!(matches!(
+        outcome,
+        RepairOutcome::ParentRefreshed {
+            missing_file_removed: false,
+            ..
+        }
+    ));
+
+    let mut unverified_result = scan_result(Mode::Media, Vec::new(), vec![parent.clone()]);
+    unverified_result.unverified_paths.push(stale.clone());
+    let outcome = run_repair(
+        &database,
+        RepairRequest::open_file(Mode::Media, stale.clone()),
+        &dependencies(
+            Arc::new(StubFileSystem::with(vec![
+                (
+                    stale.clone(),
+                    MetadataResponse::Error(io::ErrorKind::NotFound),
+                ),
+                (parent.clone(), MetadataResponse::Kind(PathKind::Directory)),
+            ])),
+            Arc::new(RecordingLauncher::default()),
+            Arc::new(RecordingScanner::returning(ScanEvent::Finished(
+                unverified_result,
+            ))),
+        ),
+    );
+    assert!(matches!(
+        outcome,
+        RepairOutcome::ParentRefreshed {
+            missing_file_removed: false,
+            ..
+        }
+    ));
+    let index = Index::open(&database).unwrap();
+    assert_eq!(indexed_paths(&index, Mode::Media), vec![stale]);
 }
 
 #[test]
@@ -681,9 +764,11 @@ fn verified_missing_parent_removes_its_subtree_in_both_modes_only() {
     match outcome {
         RepairOutcome::SubtreeRemoved {
             missing_folder,
+            missing_file,
             report,
         } => {
             assert_eq!(missing_folder, missing_parent);
+            assert_eq!(missing_file, selected);
             assert_eq!(report.removed, 3);
         }
         other => panic!("expected SubtreeRemoved, got {other:?}"),

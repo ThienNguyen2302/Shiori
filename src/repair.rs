@@ -81,10 +81,13 @@ pub enum RepairOutcome {
     },
     ParentRefreshed {
         parent: PathBuf,
+        missing_file: PathBuf,
+        missing_file_removed: bool,
         report: ReconcileReport,
     },
     SubtreeRemoved {
         missing_folder: PathBuf,
+        missing_file: PathBuf,
         report: RemovalReport,
     },
     Cancelled {
@@ -126,7 +129,9 @@ impl fmt::Display for RepairOutcome {
                 "No default app is associated with '{}'; started the Open with chooser.",
                 path.display()
             ),
-            Self::ParentRefreshed { parent, report } => write!(
+            Self::ParentRefreshed {
+                parent, report, ..
+            } => write!(
                 formatter,
                 "Refreshed '{}' ({} updated, {} removed).",
                 parent.display(),
@@ -136,6 +141,7 @@ impl fmt::Display for RepairOutcome {
             Self::SubtreeRemoved {
                 missing_folder,
                 report,
+                ..
             } => write!(
                 formatter,
                 "Removed {} indexed entries under missing folder '{}'.",
@@ -716,9 +722,25 @@ fn refresh_direct_parent(
             path: request.path,
         };
     }
+    let missing_file_removed = !result
+        .entries
+        .iter()
+        .any(|entry| compare_paths(&entry.full_path, &request.path) == PathRelation::Equal)
+        && !result.unverified_paths.iter().any(|path| {
+            matches!(
+                compare_paths(&request.path, path),
+                PathRelation::Equal | PathRelation::Descendant | PathRelation::Ambiguous
+            )
+        });
+
     match index.reconcile_ref(&result, || cancel.load(Ordering::SeqCst)) {
         Ok(ReconcileOutcome::Committed(report)) => {
-            RepairOutcome::ParentRefreshed { parent, report }
+            RepairOutcome::ParentRefreshed {
+                parent,
+                missing_file: request.path,
+                missing_file_removed,
+                report,
+            }
         }
         Ok(ReconcileOutcome::Cancelled) => RepairOutcome::Cancelled {
             action: request.action,
@@ -765,6 +787,7 @@ fn remove_missing_parent(
     }) {
         Ok(RemovalOutcome::Committed(report)) => RepairOutcome::SubtreeRemoved {
             missing_folder: missing_parent,
+            missing_file: request.path,
             report,
         },
         Ok(RemovalOutcome::Cancelled) => RepairOutcome::Cancelled {

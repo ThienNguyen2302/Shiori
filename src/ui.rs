@@ -155,6 +155,7 @@ enum ApplicationAction {
     RequestCancellation,
     ScanEvent(ScanEvent),
     RepairOutcome(RepairOutcome),
+    DismissMissingFileNotice,
     ScanWorkerClosed,
     RepairWorkerClosed,
 }
@@ -189,6 +190,7 @@ struct ApplicationState {
     selection: Option<Entry>,
     active_job: Option<ActiveJob>,
     query_dirty: bool,
+    missing_file_notice: Option<String>,
     status_message: String,
     status_is_error: bool,
     warning_messages: Vec<String>,
@@ -237,6 +239,7 @@ impl ApplicationState {
             selection: None,
             active_job: None,
             query_dirty: true,
+            missing_file_notice: None,
             status_message: if consent_given {
                 "Ready. No scan starts automatically.".to_owned()
             } else {
@@ -790,6 +793,9 @@ impl ApplicationState {
             }
             ApplicationAction::ScanEvent(event) => self.handle_scan_event(event),
             ApplicationAction::RepairOutcome(outcome) => self.handle_repair_outcome(outcome),
+            ApplicationAction::DismissMissingFileNotice => {
+                self.missing_file_notice = None;
+            }
             ApplicationAction::ScanWorkerClosed => {
                 if matches!(&self.active_job, Some(ActiveJob::Scan { .. })) {
                     self.active_job = None;
@@ -833,6 +839,7 @@ impl ApplicationState {
         if self.requires_setup() || self.scan_controls_disabled() {
             return;
         }
+        self.missing_file_notice = None;
         self.active_job = Some(ActiveJob::Repair {
             mode: request.mode,
             action: request.action,
@@ -922,22 +929,44 @@ impl ApplicationState {
             outcome @ (RepairOutcome::Launched { .. } | RepairOutcome::OpenWithFallback { .. }) => {
                 self.set_status(outcome.to_string());
             }
-            RepairOutcome::ParentRefreshed { parent, report } => {
+            RepairOutcome::ParentRefreshed {
+                parent,
+                missing_file,
+                missing_file_removed,
+                report,
+            } => {
                 self.mode_scan_state[mode_index(repaired_mode)] = true;
-                self.set_status(format!(
-                    "Refreshed '{}': {} updated, {} removed. Open the file again.",
-                    parent.display(),
-                    report.upserted,
-                    report.removed
-                ));
+                if missing_file_removed {
+                    let notice = format!(
+                        "This file was deleted or does not exist: '{}'.",
+                        missing_file.display()
+                    );
+                    self.missing_file_notice = Some(notice.clone());
+                    self.set_status(notice);
+                } else {
+                    self.set_status(format!(
+                        "Refreshed '{}': {} updated, {} removed. '{}' remains indexed or could not be verified.",
+                        parent.display(),
+                        report.upserted,
+                        report.removed,
+                        missing_file.display()
+                    ));
+                }
                 self.query_dirty = true;
             }
             RepairOutcome::SubtreeRemoved {
                 missing_folder,
+                missing_file,
                 report,
             } => {
+                let notice = format!(
+                    "This file was deleted or does not exist: '{}'.",
+                    missing_file.display()
+                );
+                self.missing_file_notice = Some(notice.clone());
                 self.set_status(format!(
-                    "Removed {} indexed entries under missing folder '{}'.",
+                    "{} Removed {} indexed entries under missing folder '{}'.",
+                    notice,
                     report.removed,
                     missing_folder.display()
                 ));
@@ -1533,6 +1562,32 @@ fn draw_scan_confirmation(
         });
     if !open {
         actions.push(ApplicationAction::CancelScanPrompt);
+    }
+}
+
+fn draw_missing_file_notice(
+    context: &egui::Context,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    let Some(notice) = state.missing_file_notice.as_deref() else {
+        return;
+    };
+
+    let mut open = true;
+    egui::Window::new("File no longer available")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .open(&mut open)
+        .show(context, |ui| {
+            ui.label(notice);
+            if ui.button("Dismiss").clicked() {
+                actions.push(ApplicationAction::DismissMissingFileNotice);
+            }
+        });
+    if !open {
+        actions.push(ApplicationAction::DismissMissingFileNotice);
     }
 }
 
@@ -2286,6 +2341,7 @@ impl eframe::App for App {
             );
         });
         draw_scan_confirmation(context, &self.state, &mut actions);
+        draw_missing_file_notice(context, &self.state, &mut actions);
 
         let has_actions = !actions.is_empty();
         for action in actions {
@@ -2831,11 +2887,72 @@ mod tests {
         state.reduce(ApplicationAction::RepairOutcome(
             RepairOutcome::ParentRefreshed {
                 parent: selected.parent_folder,
+                missing_file: selected.full_path,
+                missing_file_removed: true,
                 report: Default::default(),
             },
         ));
         assert!(state.query_dirty);
         assert!(!state.is_busy());
+    }
+
+    #[test]
+    fn missing_file_notice_is_dismissible_and_refreshes_after_commit() {
+        let mut state = initialized_state(Mode::Media);
+        let missing_file = PathBuf::from(r"C:\Photos\missing.jpg");
+        state.query_dirty = false;
+        state.start_repair(RepairRequest::open_file(
+            Mode::Media,
+            missing_file.clone(),
+        ));
+
+        state.reduce(ApplicationAction::RepairOutcome(
+            RepairOutcome::ParentRefreshed {
+                parent: missing_file.parent().unwrap().to_path_buf(),
+                missing_file: missing_file.clone(),
+                missing_file_removed: true,
+                report: Default::default(),
+            },
+        ));
+
+        let notice = state.missing_file_notice.as_ref().unwrap();
+        assert!(notice.contains(&missing_file.display().to_string()));
+        assert!(state.query_dirty);
+        assert!(!state.is_busy());
+
+        state.reduce(ApplicationAction::DismissMissingFileNotice);
+        assert!(state.missing_file_notice.is_none());
+    }
+
+    #[test]
+    fn failed_or_cancelled_repairs_do_not_claim_a_confirmed_missing_file() {
+        let missing_file = PathBuf::from(r"C:\Photos\missing.jpg");
+        let outcomes = [
+            RepairOutcome::Failed {
+                action: RepairAction::OpenFile,
+                path: missing_file.clone(),
+                message: "The parent could not be verified.".to_owned(),
+            },
+            RepairOutcome::Cancelled {
+                action: RepairAction::OpenFile,
+                path: missing_file.clone(),
+            },
+        ];
+
+        for outcome in outcomes {
+            let mut state = initialized_state(Mode::Media);
+            state.query_dirty = false;
+            state.start_repair(RepairRequest::open_file(
+                Mode::Media,
+                missing_file.clone(),
+            ));
+            state.reduce(ApplicationAction::RepairOutcome(outcome));
+
+            assert!(state.missing_file_notice.is_none());
+            assert!(!state.status_message.to_ascii_lowercase().contains("deleted"));
+            assert!(!state.query_dirty);
+            assert!(!state.is_busy());
+        }
     }
 
     #[test]
