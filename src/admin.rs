@@ -72,7 +72,10 @@ fn canonical_decimal(value: &str, maximum: u64) -> Option<u64> {
     {
         return None;
     }
-    value.parse::<u64>().ok().filter(|number| *number <= maximum)
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|number| *number <= maximum)
 }
 
 /// Reports whether the current process token is elevated.
@@ -151,7 +154,7 @@ impl Drop for LocalSidString {
 #[cfg(windows)]
 pub fn current_user_sid() -> io::Result<String> {
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER, TOKEN_QUERY};
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     let mut token = std::ptr::null_mut();
@@ -168,8 +171,8 @@ pub fn current_user_sid() -> io::Result<String> {
     if required == 0 {
         return Err(io::Error::last_os_error());
     }
-    let word_count = (required as usize + std::mem::size_of::<usize>() - 1)
-        / std::mem::size_of::<usize>();
+    let word_count =
+        (required as usize + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>();
     let mut buffer = vec![0usize; word_count];
     let mut returned = 0u32;
     // SAFETY: the aligned buffer has `required` bytes and both out-pointers are valid.
@@ -290,10 +293,12 @@ pub fn relaunch_as_admin(token: &str, requester_sid: &str) -> io::Result<()> {
         .chain(std::iter::once(0))
         .collect();
     let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
-    let parameters = format!(
-        "--shiori-scan-handoff \"{token}\" --shiori-requester-sid \"{requester_sid}\""
-    );
-    let parameters: Vec<u16> = parameters.encode_utf16().chain(std::iter::once(0)).collect();
+    let parameters =
+        format!("--shiori-scan-handoff \"{token}\" --shiori-requester-sid \"{requester_sid}\"");
+    let parameters: Vec<u16> = parameters
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     // SAFETY: both strings are NUL-terminated and outlive the call; null pointers mean no
     // owner window and the default working directory.

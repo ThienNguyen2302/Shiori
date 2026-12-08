@@ -737,13 +737,13 @@ fn canonical_decimal(value: &str, maximum: u64) -> Option<u64> {
     {
         return None;
     }
-    value.parse::<u64>().ok().filter(|number| *number <= maximum)
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|number| *number <= maximum)
 }
 
-fn encode_scan_handoff(
-    requester_sid: &str,
-    request: &ScanRequest,
-) -> Result<Vec<u8>, IndexError> {
+fn encode_scan_handoff(requester_sid: &str, request: &ScanRequest) -> Result<Vec<u8>, IndexError> {
     if request.scopes.is_empty() {
         return Err(IndexError::InvalidSettings(
             "scan handoff must contain at least one recursive scope",
@@ -756,9 +756,8 @@ fn encode_scan_handoff(
         Mode::Media => 0,
         Mode::Docs => 1,
     });
-    let scope_count = u32::try_from(request.scopes.len()).map_err(|_| {
-        IndexError::InvalidSettings("scan handoff contains too many scopes")
-    })?;
+    let scope_count = u32::try_from(request.scopes.len())
+        .map_err(|_| IndexError::InvalidSettings("scan handoff contains too many scopes"))?;
     bytes.extend_from_slice(&scope_count.to_le_bytes());
     for scope in &request.scopes {
         let ScanScope::Recursive(path) = scope else {
@@ -800,7 +799,11 @@ fn decode_scan_handoff(bytes: &[u8]) -> Result<(String, ScanRequest), IndexError
     let mode = match take_bytes(bytes, &mut cursor, 1)?[0] {
         0 => Mode::Media,
         1 => Mode::Docs,
-        _ => return Err(IndexError::InvalidSettings("scan handoff mode is malformed")),
+        _ => {
+            return Err(IndexError::InvalidSettings(
+                "scan handoff mode is malformed",
+            ))
+        }
     };
     let count = u32::from_le_bytes(
         take_bytes(bytes, &mut cursor, 4)?
@@ -842,18 +845,16 @@ fn take_bytes<'a>(
     cursor: &mut usize,
     length: usize,
 ) -> Result<&'a [u8], IndexError> {
-    let end = (*cursor).checked_add(length).filter(|end| *end <= bytes.len()).ok_or(
-        IndexError::InvalidSettings("scan handoff is truncated"),
-    )?;
+    let end = (*cursor)
+        .checked_add(length)
+        .filter(|end| *end <= bytes.len())
+        .ok_or(IndexError::InvalidSettings("scan handoff is truncated"))?;
     let value = &bytes[*cursor..end];
     *cursor = end;
     Ok(value)
 }
 
-fn take_length_prefixed<'a>(
-    bytes: &'a [u8],
-    cursor: &mut usize,
-) -> Result<&'a [u8], IndexError> {
+fn take_length_prefixed<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], IndexError> {
     let length = u32::from_le_bytes(
         take_bytes(bytes, cursor, 4)?
             .try_into()

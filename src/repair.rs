@@ -129,9 +129,7 @@ impl fmt::Display for RepairOutcome {
                 "No default app is associated with '{}'; started the Open with chooser.",
                 path.display()
             ),
-            Self::ParentRefreshed {
-                parent, report, ..
-            } => write!(
+            Self::ParentRefreshed { parent, report, .. } => write!(
                 formatter,
                 "Refreshed '{}' ({} updated, {} removed).",
                 parent.display(),
@@ -734,14 +732,12 @@ fn refresh_direct_parent(
         });
 
     match index.reconcile_ref(&result, || cancel.load(Ordering::SeqCst)) {
-        Ok(ReconcileOutcome::Committed(report)) => {
-            RepairOutcome::ParentRefreshed {
-                parent,
-                missing_file: request.path,
-                missing_file_removed,
-                report,
-            }
-        }
+        Ok(ReconcileOutcome::Committed(report)) => RepairOutcome::ParentRefreshed {
+            parent,
+            missing_file: request.path,
+            missing_file_removed,
+            report,
+        },
         Ok(ReconcileOutcome::Cancelled) => RepairOutcome::Cancelled {
             action: request.action,
             path: request.path,

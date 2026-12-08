@@ -50,15 +50,30 @@ Extension matching is case-insensitive.
 
 ## First launch and scans
 
-Before the first scan, Shiori asks for local-only indexing consent and lets you
-select drive roots. Consent and drive selection are saved only after you
-confirm the setup. Scans are explicit and apply to the active mode only:
+Before the first scan, Shiori asks for local-only indexing consent and confirms
+the first-run drive selection. These choices are saved only after you confirm.
+The scan target controls the actual scan scope: **All** means every currently
+available drive root, and **Custom…** lets you choose one drive root or folder.
+The selected target is saved for later scans.
 
-- **Full rescan** scans the selected drives for the current mode.
-- **Rescan Selected Folder** scans the selected folder and its descendants for
-  the current mode.
-- Switching between Media and Docs does not start a scan. An unscanned mode
-  shows an empty state and requires an explicit scan action.
+Scans are explicit and apply to the active mode only. **Scan** is shown before
+that mode has been scanned; afterward the action is **Rescan**. A scan recursively
+scans its target and merges results into the shared index. A custom scan updates
+only verified locations inside its target and mode; entries outside the target
+and entries in inaccessible, skipped, disconnected, or otherwise unverified
+locations are preserved. **Rescan selected folder** recursively scans the
+selected result's folder. Switching between Media and Docs does not start a
+scan.
+
+When running without Administrator rights, Scan or Rescan opens a confirmation
+with **Full Scan (Administrator)**, **Standard Scan**, and **Cancel**. The
+standard option scans with current permissions. The Administrator option asks
+Windows UAC to start the same application with the exact requested mode and
+target; the elevated process continues only for the same Windows user and
+requires the saved indexing consent. If UAC is cancelled, the current window
+stays open and no scan starts. If UAC uses a different administrator account,
+Shiori will not access the original user's index or continue the scan. Already
+elevated instances start an explicitly requested scan without this prompt.
 
 Scans run in the background. The interface shows progress and the current
 directory, and offers cancellation. Results are staged until a scan completes;
@@ -126,14 +141,16 @@ cargo test classify_extension
 
 ## Using Shiori
 
-The window has a compact top bar (Media/Docs mode switch and Administrator
-status), a filter and scan section, a results area, and a status bar showing
-the current status message, worker state, result count/page, and privilege
-level.
+The window has a compact top bar (Media/Docs mode switch), wrapped filter and
+scan controls, a scrollable results area, and a status bar showing the current
+message, worker state, result count/page, and privilege level. Long target
+paths are shortened in the control and shown in full on hover; narrow windows
+wrap the controls instead of hiding their actions.
 
 Available actions include:
 
-- Full rescan of the active mode
+- Choose **All** or a **Custom…** scan target, then **Scan** or **Rescan**
+- Cancel an active scan
 - Recursive rescan of a selected folder
 - Search and category, drive, parent-folder, and modified-month filters
 - Open a file with the OS default application
@@ -168,10 +185,23 @@ reported in the status bar.
 
 ### Administrator mode
 
-Shiori detects at startup whether it runs with Administrator rights. When it
-does not, **Relaunch as Administrator** asks Windows (UAC) to start an elevated
-instance and closes the current window once that succeeds. Declining the UAC
-prompt keeps the current, non-elevated instance running. Administrator mode is
-optional; it only helps read folders that standard users cannot access. The
-privacy guarantees above apply in both modes.
+Shiori detects whether it runs with Administrator rights and shows that status
+in the status area. Elevation is offered only as part of an explicit scan
+request. The one-time handoff carries the requested mode and native scan
+targets, and the elevated instance validates the original user's SID and
+consent before continuing. A different administrator account cannot continue
+the original user's scan. Administrator access may let a scan read locations
+that standard users cannot; inaccessible or unverified locations are still
+preserved and reported.
+
+### Missing-file notice
+
+When opening a stale indexed file confirms that it is missing, Shiori repairs
+the index and shows a dismissible notice that the file was deleted or does not
+exist. If its parent is accessible, repair refreshes only that folder's direct
+entries for the active mode. If the parent is confirmed missing and its drive
+is verified, Shiori removes the missing subtree from the index in both modes.
+It never deletes the original file or folder. If the location cannot be
+verified, or repair fails or is cancelled, Shiori preserves the index entries
+and reports the problem instead of claiming the file was removed.
 

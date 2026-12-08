@@ -208,7 +208,9 @@ fn scan_handoff_round_trips_scopes_without_overwriting_user_settings_or_index() 
     };
 
     let mut index = Index::open(&database).unwrap();
-    index.set_consent_and_selected_drives(true, &[selected_drive.clone()]).unwrap();
+    index
+        .set_consent_and_selected_drives(true, std::slice::from_ref(&selected_drive))
+        .unwrap();
     index.set_scan_target(&custom_target).unwrap();
     index
         .reconcile(scanned(
@@ -315,8 +317,14 @@ fn handoff_rejects_direct_and_invalid_recursive_scopes() {
     let requester_sid = "S-1-5-21-11-22-33-1001";
 
     for (token, scope) in [
-        ("e".repeat(64), ScanScope::Direct(directory.path().to_path_buf())),
-        ("f".repeat(64), ScanScope::Recursive(PathBuf::from("relative"))),
+        (
+            "e".repeat(64),
+            ScanScope::Direct(directory.path().to_path_buf()),
+        ),
+        (
+            "f".repeat(64),
+            ScanScope::Recursive(PathBuf::from("relative")),
+        ),
     ] {
         let request = ScanRequest {
             mode: Mode::Media,
@@ -811,10 +819,7 @@ fn reconciliation_replaces_only_exact_verified_directories_and_preserves_unverif
     assert_eq!(report.preserved_unverified, 1);
     assert_eq!(report.removed, 2);
 
-    let indexed_entries = index
-        .query(QueryFilter::new(Mode::Media))
-        .unwrap()
-        .entries;
+    let indexed_entries = index.query(QueryFilter::new(Mode::Media)).unwrap().entries;
     let indexed: Vec<_> = indexed_entries
         .iter()
         .map(|item| item.full_path.clone())
