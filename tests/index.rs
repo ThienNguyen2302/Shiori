@@ -10,7 +10,7 @@ use shiori::paths::ascii_fold_key;
 use shiori::paths::{
     compare_paths, drive_root, encode_os_str, encode_path, path_key, PathRelation,
 };
-use shiori::scanner::{Category, Entry, Mode, ScanResult};
+use shiori::scanner::{Category, Entry, Mode, ScanRequest, ScanResult, ScanScope};
 
 fn drive_for(_path: &Path) -> PathBuf {
     #[cfg(windows)]
@@ -128,6 +128,249 @@ fn persists_entries_settings_and_distinguishes_empty_scan_from_unscanned() {
     assert!(index.scan_state(Mode::Docs).unwrap().is_some());
     assert_eq!(index.query(QueryFilter::new(Mode::Docs)).unwrap().total, 0);
     assert!(index.scan_state(Mode::Docs).unwrap().is_some());
+}
+
+#[test]
+fn persists_scan_target_without_overwriting_other_settings_and_rejects_malformed_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let custom_target = shiori::scan_target::ScanTarget::Custom(directory.path().join("Photos"));
+    let selected_drive = drive_for(directory.path());
+
+    {
+        let mut index = Index::open(&database).unwrap();
+        assert_eq!(index.scan_target().unwrap(), None);
+        index.set_consent_given(true).unwrap();
+        index
+            .set_selected_drives(std::slice::from_ref(&selected_drive))
+            .unwrap();
+        index.set_scan_target(&custom_target).unwrap();
+    }
+
+    {
+        let mut index = Index::open(&database).unwrap();
+        assert_eq!(index.scan_target().unwrap(), Some(custom_target));
+        index
+            .set_scan_target(&shiori::scan_target::ScanTarget::All)
+            .unwrap();
+    }
+
+    {
+        let index = Index::open(&database).unwrap();
+        assert_eq!(
+            index.scan_target().unwrap(),
+            Some(shiori::scan_target::ScanTarget::All)
+        );
+        assert!(index.consent_given().unwrap());
+        assert_eq!(index.selected_drives().unwrap(), vec![selected_drive]);
+    }
+
+    let mut invalid_custom_relative = vec![1];
+    invalid_custom_relative.extend(encode_path(Path::new("relative")));
+    let mut invalid_custom_parent = vec![1];
+    invalid_custom_parent.extend(encode_path(&directory.path().join("..").join("outside")));
+    for malformed in [
+        vec![0, 1],
+        vec![2],
+        vec![1, 0xff],
+        invalid_custom_relative,
+        invalid_custom_parent,
+    ] {
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('scan_target', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![malformed],
+            )
+            .unwrap();
+        drop(connection);
+        assert!(Index::open(&database).unwrap().scan_target().is_err());
+    }
+}
+
+#[test]
+fn scan_handoff_round_trips_scopes_without_overwriting_user_settings_or_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let selected_drive = drive_for(directory.path());
+    let media_file = directory.path().join("Photo.jpg");
+    let custom_target = shiori::scan_target::ScanTarget::Custom(directory.path().join("Saved"));
+    let requester_sid = "S-1-5-21-11-22-33-1001";
+    let token = "a".repeat(64);
+    let request = ScanRequest {
+        mode: Mode::Docs,
+        scopes: vec![
+            ScanScope::Recursive(selected_drive.clone()),
+            ScanScope::Recursive(directory.path().join("SecondRoot")),
+            ScanScope::Recursive(directory.path().join("Photos-旅行")),
+        ],
+    };
+
+    let mut index = Index::open(&database).unwrap();
+    index
+        .set_consent_and_selected_drives(true, std::slice::from_ref(&selected_drive))
+        .unwrap();
+    index.set_scan_target(&custom_target).unwrap();
+    index
+        .reconcile(scanned(
+            Mode::Media,
+            vec![entry(&media_file, Mode::Media, Category::Image, 1)],
+            vec![directory.path().to_path_buf()],
+        ))
+        .unwrap();
+
+    index
+        .save_scan_handoff(&token, requester_sid, &request)
+        .unwrap();
+    assert_eq!(
+        index
+            .consume_scan_handoff(&token, requester_sid, requester_sid)
+            .unwrap(),
+        request
+    );
+    assert!(index
+        .consume_scan_handoff(&token, requester_sid, requester_sid)
+        .is_err());
+    assert!(index.consent_given().unwrap());
+    assert_eq!(index.selected_drives().unwrap(), vec![selected_drive]);
+    assert_eq!(index.scan_target().unwrap(), Some(custom_target));
+    assert_eq!(index.query(QueryFilter::new(Mode::Media)).unwrap().total, 1);
+}
+
+#[test]
+fn invalid_handoff_token_or_sid_does_not_consume_the_saved_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let requester_sid = "S-1-5-21-11-22-33-1001";
+    let token = "b".repeat(64);
+    let request = ScanRequest {
+        mode: Mode::Media,
+        scopes: vec![ScanScope::Recursive(drive_for(directory.path()))],
+    };
+    let mut index = Index::open(&database).unwrap();
+    index.set_consent_given(true).unwrap();
+    index
+        .save_scan_handoff(&token, requester_sid, &request)
+        .unwrap();
+
+    assert!(index
+        .consume_scan_handoff(&"c".repeat(64), requester_sid, requester_sid)
+        .is_err());
+    assert!(index
+        .consume_scan_handoff(&token, "S-1-5-21-99-88-77-1002", requester_sid)
+        .is_err());
+    assert_eq!(
+        index
+            .consume_scan_handoff(&token, requester_sid, requester_sid)
+            .unwrap(),
+        request
+    );
+}
+
+#[test]
+fn missing_consent_and_malformed_handoffs_are_rejected_without_consumption() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("index.sqlite");
+    let requester_sid = "S-1-5-21-11-22-33-1001";
+    let token = "d".repeat(64);
+    let request = ScanRequest {
+        mode: Mode::Docs,
+        scopes: vec![ScanScope::Recursive(directory.path().to_path_buf())],
+    };
+    let mut index = Index::open(&database).unwrap();
+    index.set_consent_given(true).unwrap();
+    index
+        .save_scan_handoff(&token, requester_sid, &request)
+        .unwrap();
+    index.set_consent_given(false).unwrap();
+    assert!(index
+        .consume_scan_handoff(&token, requester_sid, requester_sid)
+        .is_err());
+    index.set_consent_given(true).unwrap();
+
+    let key = format!("pending_scan_handoff:{token}");
+    let connection = Connection::open(&database).unwrap();
+    connection
+        .execute(
+            "UPDATE settings SET value = ?1 WHERE key = ?2",
+            params![vec![1u8, 2, 3], &key],
+        )
+        .unwrap();
+    assert!(index
+        .consume_scan_handoff(&token, requester_sid, requester_sid)
+        .is_err());
+    assert!(connection
+        .query_row(
+            "SELECT 1 FROM settings WHERE key = ?1",
+            params![key],
+            |_| Ok(()),
+        )
+        .is_ok());
+}
+
+#[test]
+fn handoff_rejects_direct_and_invalid_recursive_scopes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut index = Index::open(directory.path().join("index.sqlite")).unwrap();
+    index.set_consent_given(true).unwrap();
+    let requester_sid = "S-1-5-21-11-22-33-1001";
+
+    for (token, scope) in [
+        (
+            "e".repeat(64),
+            ScanScope::Direct(directory.path().to_path_buf()),
+        ),
+        (
+            "f".repeat(64),
+            ScanScope::Recursive(PathBuf::from("relative")),
+        ),
+    ] {
+        let request = ScanRequest {
+            mode: Mode::Media,
+            scopes: vec![scope],
+        };
+        assert!(index
+            .save_scan_handoff(&token, requester_sid, &request)
+            .is_err());
+    }
+
+    let request = ScanRequest {
+        mode: Mode::Media,
+        scopes: vec![ScanScope::Recursive(directory.path().to_path_buf())],
+    };
+    assert!(index
+        .save_scan_handoff(&"0".repeat(64), "S-1-5", &request)
+        .is_err());
+}
+
+#[test]
+fn discarding_a_handoff_removes_only_the_exact_token() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut index = Index::open(directory.path().join("index.sqlite")).unwrap();
+    index.set_consent_given(true).unwrap();
+    let requester_sid = "S-1-5-21-11-22-33-1001";
+    let request = ScanRequest {
+        mode: Mode::Media,
+        scopes: vec![ScanScope::Recursive(drive_for(directory.path()))],
+    };
+    let first = "1".repeat(64);
+    let second = "2".repeat(64);
+    index
+        .save_scan_handoff(&first, requester_sid, &request)
+        .unwrap();
+    index
+        .save_scan_handoff(&second, requester_sid, &request)
+        .unwrap();
+
+    assert!(index.discard_scan_handoff(&first).unwrap());
+    assert!(!index.discard_scan_handoff(&first).unwrap());
+    assert_eq!(
+        index
+            .consume_scan_handoff(&second, requester_sid, requester_sid)
+            .unwrap(),
+        request
+    );
 }
 
 #[test]
@@ -377,6 +620,111 @@ fn query_searches_filters_and_pages_stably_with_mode_isolation() {
 }
 
 #[test]
+fn parent_filter_is_recursive_component_safe_and_composes_with_filters_and_pages() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let photos = root.join("Photos");
+    let nested = photos.join("Nested");
+    let sibling = root.join("Photos-old");
+    let direct = entry(
+        &photos.join("direct.jpg"),
+        Mode::Media,
+        Category::Image,
+        1_705_276_800,
+    );
+    let deep = entry(
+        &nested.join("deep.jpg"),
+        Mode::Media,
+        Category::Image,
+        1_705_276_800,
+    );
+    let deep_video = entry(
+        &nested.join("deep.mp4"),
+        Mode::Media,
+        Category::Video,
+        1_705_276_800,
+    );
+    let later = entry(
+        &nested.join("later.jpg"),
+        Mode::Media,
+        Category::Image,
+        1_710_460_800,
+    );
+    let outside = entry(
+        &sibling.join("outside.jpg"),
+        Mode::Media,
+        Category::Image,
+        1_705_276_800,
+    );
+    let mut paged_files: Vec<Entry> = (0..5)
+        .map(|number| {
+            entry(
+                &nested.join(format!("trip-{number}.jpg")),
+                Mode::Media,
+                Category::Image,
+                1_705_276_800,
+            )
+        })
+        .collect();
+    let mut all = vec![
+        direct.clone(),
+        deep.clone(),
+        deep_video.clone(),
+        later.clone(),
+        outside.clone(),
+    ];
+    all.extend(paged_files.iter().cloned());
+    let mut index = Index::open(root.join("index.sqlite")).unwrap();
+    index
+        .reconcile(scanned(
+            Mode::Media,
+            all,
+            vec![photos.clone(), nested.clone(), sibling.clone()],
+        ))
+        .unwrap();
+
+    let mut scoped = QueryFilter::new(Mode::Media);
+    scoped.parent_folder = Some(photos.clone());
+    scoped.limit = 100;
+    let page = index.query(scoped).unwrap();
+    assert_eq!(page.total, 9);
+    let scoped_paths: Vec<PathBuf> = page
+        .entries
+        .into_iter()
+        .map(|item| item.full_path)
+        .collect();
+    assert!(scoped_paths.contains(&direct.full_path));
+    assert!(scoped_paths.contains(&deep.full_path));
+    assert!(!scoped_paths.contains(&outside.full_path));
+
+    let mut sibling_scope = QueryFilter::new(Mode::Media);
+    sibling_scope.parent_folder = Some(sibling.clone());
+    assert_eq!(index.query(sibling_scope).unwrap().total, 1);
+
+    let mut combined = QueryFilter::new(Mode::Media);
+    combined.parent_folder = Some(photos.clone());
+    combined.search = Some("TRIP".to_owned());
+    combined.category = Some(Category::Image);
+    combined.drive = Some(drive_for(&direct.full_path));
+    combined.modified_month = Some((2024, 1));
+    combined.limit = 2;
+    paged_files.sort_by_key(|item| path_key(&item.full_path));
+    let expected: Vec<PathBuf> = paged_files.into_iter().map(|item| item.full_path).collect();
+    let mut paged = Vec::new();
+    loop {
+        let page = index.query(combined.clone()).unwrap();
+        assert_eq!(page.total, expected.len() as u64);
+        if page.entries.is_empty() {
+            break;
+        }
+        assert!(page.entries.len() <= 2);
+        combined.offset += page.entries.len() as u64;
+        paged.extend(page.entries.into_iter().map(|item| item.full_path));
+    }
+    assert_eq!(paged, expected);
+}
+
+#[test]
 fn ascii_case_variant_entries_deduplicate_to_one_row_with_last_display_path() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -414,10 +762,11 @@ fn ascii_case_variant_entries_deduplicate_to_one_row_with_last_display_path() {
 fn reconciliation_replaces_only_exact_verified_directories_and_preserves_unverified_paths() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let verified = root.join("Verified");
-    let unverified = root.join("Unverified");
-    let sibling = root.join("Verified-old");
+    let verified = root.join("Photos");
+    let unverified = verified.join("Unverified");
+    let sibling = root.join("Photos-old");
     let old_verified = entry(&verified.join("stale.jpg"), Mode::Media, Category::Image, 1);
+    let old_current = entry(&verified.join("fresh.jpg"), Mode::Media, Category::Image, 1);
     let unverified_child = unverified.join("Blocked");
     let old_unverified = entry(
         &unverified_child.join("keep.jpg"),
@@ -431,6 +780,12 @@ fn reconciliation_replaces_only_exact_verified_directories_and_preserves_unverif
         Category::Image,
         1,
     );
+    let old_docs = entry(
+        &verified.join("report.pdf"),
+        Mode::Docs,
+        Category::Document,
+        1,
+    );
     let new_verified = entry(&verified.join("fresh.jpg"), Mode::Media, Category::Image, 2);
 
     let mut index = Index::open(root.join("index.sqlite")).unwrap();
@@ -439,10 +794,18 @@ fn reconciliation_replaces_only_exact_verified_directories_and_preserves_unverif
             Mode::Media,
             vec![
                 old_verified.clone(),
+                old_current,
                 old_unverified.clone(),
                 old_sibling.clone(),
             ],
             vec![verified.clone(), unverified_child.clone(), sibling.clone()],
+        ))
+        .unwrap();
+    index
+        .reconcile(scanned(
+            Mode::Docs,
+            vec![old_docs.clone()],
+            vec![verified.clone()],
         ))
         .unwrap();
 
@@ -454,19 +817,22 @@ fn reconciliation_replaces_only_exact_verified_directories_and_preserves_unverif
     result.unverified_paths.push(unverified_child);
     let report = index.reconcile(result).unwrap();
     assert_eq!(report.preserved_unverified, 1);
-    assert_eq!(report.removed, 1);
+    assert_eq!(report.removed, 2);
 
-    let indexed: Vec<_> = index
-        .query(QueryFilter::new(Mode::Media))
-        .unwrap()
-        .entries
-        .into_iter()
-        .map(|item| item.full_path)
+    let indexed_entries = index.query(QueryFilter::new(Mode::Media)).unwrap().entries;
+    let indexed: Vec<_> = indexed_entries
+        .iter()
+        .map(|item| item.full_path.clone())
         .collect();
     assert!(indexed.contains(&new_verified.full_path));
+    assert!(indexed_entries.contains(&new_verified));
     assert!(!indexed.contains(&old_verified.full_path));
     assert!(indexed.contains(&old_unverified.full_path));
     assert!(indexed.contains(&old_sibling.full_path));
+    assert_eq!(
+        index.query(QueryFilter::new(Mode::Docs)).unwrap().entries,
+        vec![old_docs]
+    );
 }
 
 #[test]

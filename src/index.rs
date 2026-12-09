@@ -11,12 +11,15 @@ use rusqlite::{
 
 use crate::paths::{
     compare_paths, decode_os_string, decode_path, drive_root, encode_os_str, encode_path,
-    is_absolute_path, path_key, PathRelation,
+    is_absolute_path, path_key, path_key_prefix_range, PathRelation,
 };
-use crate::scanner::{Category, Entry, Mode, ScanResult};
+use crate::scan_target::{validate_target_path, ScanTarget};
+use crate::scanner::{Category, Entry, Mode, ScanRequest, ScanResult, ScanScope};
 
 const SCHEMA_VERSION: i64 = 2;
 const DEFAULT_PAGE_SIZE: u32 = 100;
+const SCAN_HANDOFF_VERSION: u8 = 1;
+const SCAN_HANDOFF_TOKEN_HEX_LENGTH: usize = 64;
 
 #[derive(Debug)]
 pub enum IndexError {
@@ -225,8 +228,10 @@ impl Index {
         }
 
         if let Some(parent) = filter.parent_folder.as_deref() {
-            clauses.push("parent_path = ?".to_owned());
-            values.push(Value::Blob(path_key(parent)));
+            let (lower, upper) = path_key_prefix_range(parent);
+            clauses.push("path_key >= ? AND path_key < ?".to_owned());
+            values.push(Value::Blob(lower));
+            values.push(Value::Blob(upper));
         }
 
         if let Some((year, month)) = filter.modified_month {
@@ -484,22 +489,7 @@ impl Index {
     }
 
     pub fn consent_given(&self) -> Result<bool, IndexError> {
-        let value: Option<Vec<u8>> = self
-            .connection
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'consent_given'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match value.as_deref() {
-            None => Ok(false),
-            Some(bytes) if bytes.len() == 1 && bytes[0] == 0 => Ok(false),
-            Some(bytes) if bytes.len() == 1 && bytes[0] == 1 => Ok(true),
-            Some(_) => Err(IndexError::InvalidSettings(
-                "consent flag must be a single zero or one byte",
-            )),
-        }
+        read_consent_given(&self.connection)
     }
 
     pub fn set_consent_given(&mut self, consent_given: bool) -> Result<(), IndexError> {
@@ -509,6 +499,109 @@ impl Index {
             params![vec![u8::from(consent_given)]],
         )?;
         Ok(())
+    }
+
+    pub fn scan_target(&self) -> Result<Option<ScanTarget>, IndexError> {
+        let value: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'scan_target'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        value.map(|bytes| decode_scan_target(&bytes)).transpose()
+    }
+
+    pub fn set_scan_target(&mut self, target: &ScanTarget) -> Result<(), IndexError> {
+        let encoded = encode_scan_target(target)?;
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO settings (key, value) VALUES ('scan_target', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![encoded],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn save_scan_handoff(
+        &mut self,
+        token: &str,
+        requester_sid: &str,
+        request: &ScanRequest,
+    ) -> Result<(), IndexError> {
+        validate_scan_handoff_token(token)?;
+        validate_requester_sid(requester_sid)?;
+        let encoded = encode_scan_handoff(requester_sid, request)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !read_consent_given(&transaction)? {
+            return Err(IndexError::InvalidSettings(
+                "scan handoff requires saved local-indexing consent",
+            ));
+        }
+        transaction.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+            params![scan_handoff_setting_key(token), encoded],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn consume_scan_handoff(
+        &mut self,
+        token: &str,
+        command_line_sid: &str,
+        elevated_process_sid: &str,
+    ) -> Result<ScanRequest, IndexError> {
+        validate_scan_handoff_token(token)?;
+        validate_requester_sid(command_line_sid)?;
+        validate_requester_sid(elevated_process_sid)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value: Option<Vec<u8>> = transaction
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![scan_handoff_setting_key(token)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let value = value.ok_or(IndexError::InvalidSettings(
+            "scan handoff token is missing or already consumed",
+        ))?;
+        let (stored_sid, request) = decode_scan_handoff(&value)?;
+        if stored_sid != command_line_sid || stored_sid != elevated_process_sid {
+            return Err(IndexError::InvalidSettings(
+                "scan handoff requester does not match the current user",
+            ));
+        }
+        if !read_consent_given(&transaction)? {
+            return Err(IndexError::InvalidSettings(
+                "scan handoff requires saved local-indexing consent",
+            ));
+        }
+        transaction.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![scan_handoff_setting_key(token)],
+        )?;
+        transaction.commit()?;
+        Ok(request)
+    }
+
+    pub fn discard_scan_handoff(&mut self, token: &str) -> Result<bool, IndexError> {
+        validate_scan_handoff_token(token)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = transaction.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![scan_handoff_setting_key(token)],
+        )?;
+        transaction.commit()?;
+        Ok(removed == 1)
     }
 
     pub fn selected_drives(&self) -> Result<Vec<PathBuf>, IndexError> {
@@ -581,6 +674,230 @@ fn encode_selected_drives(drives: &[PathBuf]) -> Result<Vec<u8>, IndexError> {
         }
     }
     encode_path_list(&unique)
+}
+
+fn encode_scan_target(target: &ScanTarget) -> Result<Vec<u8>, IndexError> {
+    match target {
+        ScanTarget::All => Ok(vec![0]),
+        ScanTarget::Custom(path) => {
+            validate_target_path(path).map_err(|_| {
+                IndexError::InvalidSettings(
+                    "custom scan target must be absolute and contain no parent components",
+                )
+            })?;
+            let mut bytes = vec![1];
+            bytes.extend(encode_path(path));
+            Ok(bytes)
+        }
+    }
+}
+
+fn scan_handoff_setting_key(token: &str) -> String {
+    format!("pending_scan_handoff:{token}")
+}
+
+fn validate_scan_handoff_token(token: &str) -> Result<(), IndexError> {
+    if token.len() == SCAN_HANDOFF_TOKEN_HEX_LENGTH
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err(IndexError::InvalidSettings(
+            "scan handoff token must be 256-bit lowercase hexadecimal",
+        ))
+    }
+}
+
+fn validate_requester_sid(sid: &str) -> Result<(), IndexError> {
+    let mut parts = sid.split('-');
+    let valid_header = parts.next() == Some("S") && parts.next() == Some("1");
+    let authority = parts
+        .next()
+        .and_then(|part| canonical_decimal(part, 0x0000_ffff_ffff_ffff));
+    let sub_authorities: Vec<_> = parts.collect();
+    let valid_sub_authorities = (1..=15).contains(&sub_authorities.len())
+        && sub_authorities
+            .iter()
+            .all(|part| canonical_decimal(part, u32::MAX as u64).is_some());
+    if valid_header && authority.is_some() && valid_sub_authorities {
+        Ok(())
+    } else {
+        Err(IndexError::InvalidSettings(
+            "scan handoff requester SID is not canonical",
+        ))
+    }
+}
+
+fn canonical_decimal(value: &str, maximum: u64) -> Option<u64> {
+    if value.is_empty()
+        || (value.len() > 1 && value.starts_with('0'))
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|number| *number <= maximum)
+}
+
+fn encode_scan_handoff(requester_sid: &str, request: &ScanRequest) -> Result<Vec<u8>, IndexError> {
+    if request.scopes.is_empty() {
+        return Err(IndexError::InvalidSettings(
+            "scan handoff must contain at least one recursive scope",
+        ));
+    }
+
+    let mut bytes = vec![SCAN_HANDOFF_VERSION];
+    append_length_prefixed(&mut bytes, requester_sid.as_bytes())?;
+    bytes.push(match request.mode {
+        Mode::Media => 0,
+        Mode::Docs => 1,
+    });
+    let scope_count = u32::try_from(request.scopes.len())
+        .map_err(|_| IndexError::InvalidSettings("scan handoff contains too many scopes"))?;
+    bytes.extend_from_slice(&scope_count.to_le_bytes());
+    for scope in &request.scopes {
+        let ScanScope::Recursive(path) = scope else {
+            return Err(IndexError::InvalidSettings(
+                "scan handoff only accepts recursive scopes",
+            ));
+        };
+        validate_target_path(path).map_err(|_| {
+            IndexError::InvalidSettings(
+                "scan handoff paths must be absolute and contain no parent components",
+            )
+        })?;
+        bytes.push(1);
+        append_length_prefixed(&mut bytes, &encode_path(path))?;
+    }
+    Ok(bytes)
+}
+
+fn append_length_prefixed(bytes: &mut Vec<u8>, value: &[u8]) -> Result<(), IndexError> {
+    let length = u32::try_from(value.len())
+        .map_err(|_| IndexError::InvalidSettings("scan handoff field is too large"))?;
+    bytes.extend_from_slice(&length.to_le_bytes());
+    bytes.extend_from_slice(value);
+    Ok(())
+}
+
+fn decode_scan_handoff(bytes: &[u8]) -> Result<(String, ScanRequest), IndexError> {
+    let mut cursor = 0;
+    if take_bytes(bytes, &mut cursor, 1)?[0] != SCAN_HANDOFF_VERSION {
+        return Err(IndexError::InvalidSettings(
+            "scan handoff version is unsupported",
+        ));
+    }
+    let sid_bytes = take_length_prefixed(bytes, &mut cursor)?;
+    let requester_sid = std::str::from_utf8(sid_bytes)
+        .map_err(|_| IndexError::InvalidSettings("scan handoff SID is malformed"))?
+        .to_owned();
+    validate_requester_sid(&requester_sid)?;
+    let mode = match take_bytes(bytes, &mut cursor, 1)?[0] {
+        0 => Mode::Media,
+        1 => Mode::Docs,
+        _ => {
+            return Err(IndexError::InvalidSettings(
+                "scan handoff mode is malformed",
+            ))
+        }
+    };
+    let count = u32::from_le_bytes(
+        take_bytes(bytes, &mut cursor, 4)?
+            .try_into()
+            .map_err(|_| IndexError::InvalidSettings("scan handoff scope count is malformed"))?,
+    ) as usize;
+    if count == 0 || count > bytes.len().saturating_sub(cursor) / 5 {
+        return Err(IndexError::InvalidSettings(
+            "scan handoff scope count is malformed",
+        ));
+    }
+
+    let mut scopes = Vec::with_capacity(count);
+    for _ in 0..count {
+        if take_bytes(bytes, &mut cursor, 1)?[0] != 1 {
+            return Err(IndexError::InvalidSettings(
+                "scan handoff contains a non-recursive scope",
+            ));
+        }
+        let path_bytes = take_length_prefixed(bytes, &mut cursor)?;
+        let path = decode_path(path_bytes).map_err(|_| IndexError::InvalidPathEncoding)?;
+        validate_target_path(&path).map_err(|_| {
+            IndexError::InvalidSettings(
+                "scan handoff paths must be absolute and contain no parent components",
+            )
+        })?;
+        scopes.push(ScanScope::Recursive(path));
+    }
+    if cursor != bytes.len() {
+        return Err(IndexError::InvalidSettings(
+            "scan handoff contains trailing data",
+        ));
+    }
+    Ok((requester_sid, ScanRequest { mode, scopes }))
+}
+
+fn take_bytes<'a>(
+    bytes: &'a [u8],
+    cursor: &mut usize,
+    length: usize,
+) -> Result<&'a [u8], IndexError> {
+    let end = (*cursor)
+        .checked_add(length)
+        .filter(|end| *end <= bytes.len())
+        .ok_or(IndexError::InvalidSettings("scan handoff is truncated"))?;
+    let value = &bytes[*cursor..end];
+    *cursor = end;
+    Ok(value)
+}
+
+fn take_length_prefixed<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], IndexError> {
+    let length = u32::from_le_bytes(
+        take_bytes(bytes, cursor, 4)?
+            .try_into()
+            .map_err(|_| IndexError::InvalidSettings("scan handoff field is malformed"))?,
+    ) as usize;
+    take_bytes(bytes, cursor, length)
+}
+
+fn read_consent_given(connection: &Connection) -> Result<bool, IndexError> {
+    let value: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'consent_given'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match value.as_deref() {
+        None => Ok(false),
+        Some(bytes) if bytes.len() == 1 && bytes[0] == 0 => Ok(false),
+        Some(bytes) if bytes.len() == 1 && bytes[0] == 1 => Ok(true),
+        Some(_) => Err(IndexError::InvalidSettings(
+            "consent flag must be a single zero or one byte",
+        )),
+    }
+}
+
+fn decode_scan_target(bytes: &[u8]) -> Result<ScanTarget, IndexError> {
+    match bytes.first() {
+        Some(&0) if bytes.len() == 1 => Ok(ScanTarget::All),
+        Some(&0) => Err(IndexError::InvalidSettings(
+            "all scan target contains trailing data",
+        )),
+        Some(&1) => {
+            let path = decode_path(&bytes[1..]).map_err(|_| IndexError::InvalidPathEncoding)?;
+            validate_target_path(&path).map_err(|_| {
+                IndexError::InvalidSettings(
+                    "custom scan target must be absolute and contain no parent components",
+                )
+            })?;
+            Ok(ScanTarget::Custom(path))
+        }
+        _ => Err(IndexError::InvalidSettings("unknown scan target encoding")),
+    }
 }
 
 fn initialize_schema(connection: &mut Connection) -> Result<(), IndexError> {

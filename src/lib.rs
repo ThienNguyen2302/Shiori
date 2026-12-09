@@ -1,6 +1,11 @@
+pub mod admin;
 pub mod config;
+pub mod folder_tree;
+pub mod format;
 pub mod index;
 pub mod paths;
+pub mod picker;
 pub mod repair;
+pub mod scan_target;
 pub mod scanner;
 pub mod ui;

@@ -1,11 +1,19 @@
+use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
+use crate::admin::{current_user_sid, is_uac_cancelled, new_scan_handoff_token, relaunch_as_admin};
+use crate::folder_tree::{build_folder_tree, FolderTreeNode};
+use crate::format::{format_modified, format_size};
 use crate::index::{Index, QueryFilter, QueryPage};
-use crate::paths::{available_drive_roots, path_key};
+use crate::paths::{available_drive_roots, drive_root, path_key};
 use crate::repair::{spawn_repair, RepairAction, RepairOutcome, RepairRequest};
+use crate::scan_target::{scan_request, ScanTarget};
 use crate::scanner::{
     spawn_scan_and_reconcile, Category, Entry, Mode, ScanEvent, ScanRequest, ScanScope,
 };
@@ -13,13 +21,53 @@ use crate::scanner::{
 const PAGE_SIZE: u32 = 100;
 const MAX_MESSAGES_PER_FRAME: usize = 256;
 const MAX_VISIBLE_WARNINGS: usize = 24;
+const TREE_INDENT: f32 = 16.0;
+const ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(190, 45, 45);
 const CONSENT_COPY: &str = "Shiori indexes file metadata locally on this device only. \
 It never uploads files or index data. It does not move, modify, copy, or delete your \
 original files; indexed originals remain unchanged.";
 
 pub enum StartupState {
     Ready(PathBuf),
+    ContinueScan {
+        database_path: PathBuf,
+        token: String,
+        requester_sid: String,
+        process_sid: String,
+    },
     Failed(String),
+}
+
+/// Privilege level of the running process, detected once at startup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AdminStatus {
+    Elevated,
+    Standard,
+    Unknown(String),
+}
+
+impl AdminStatus {
+    pub fn from_detection(detected: io::Result<bool>) -> Self {
+        match detected {
+            Ok(true) => Self::Elevated,
+            Ok(false) => Self::Standard,
+            Err(error) => Self::Unknown(error.to_string()),
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Elevated => "Administrator",
+            Self::Standard => "Standard user",
+            Self::Unknown(_) => "Privilege unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResultsView {
+    FolderTree,
+    FlatList,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,11 +95,19 @@ enum ActiveJob {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ApplicationEffect {
-    PersistSetup { selected_drives: Vec<PathBuf> },
-    PersistDriveSelection { selected_drives: Vec<PathBuf> },
-    StartScan(ScanRequest),
+    PersistSetup {
+        selected_drives: Vec<PathBuf>,
+    },
+    PickCustomFolder,
+    PersistScanTarget(ScanTarget),
+    StartScan {
+        request: ScanRequest,
+        kind: ScanKind,
+    },
+    SpawnScan(ScanRequest),
     StartRepair(RepairRequest),
     CancelWorker,
+    RelaunchAdmin(ScanRequest),
 }
 
 #[derive(Clone, Debug)]
@@ -61,9 +117,13 @@ enum ApplicationAction {
     ConfirmSetup,
     SetupPersisted,
     SetupPersistenceFailed(String),
-    RequestDriveSelectionSave,
-    DriveSelectionPersisted,
-    DriveSelectionPersistenceFailed(String),
+    ChooseAll,
+    RequestCustomPicker,
+    CustomPicked(PathBuf),
+    CustomPickerCancelled,
+    CustomPickerFailed(String),
+    ScanTargetPersisted(ScanTarget),
+    ScanTargetPersistenceFailed(String),
     SwitchMode(Mode),
     SetSearch(String),
     SetCategory(Option<Category>),
@@ -78,11 +138,24 @@ enum ApplicationAction {
     SelectResult(PathBuf),
     RequestFullRescan,
     RequestFolderRescan,
+    RequestScan(ScanRequest, ScanKind, Option<ScanTarget>),
+    ConfirmStandardScan,
+    ConfirmAdminScan,
+    CancelScanPrompt,
     OpenSelectedFile,
+    OpenSelectedWith,
     OpenSelectedFolder,
+    OpenFilterFolder,
+    SelectTreeFolder(PathBuf),
+    ToggleTreeFolder(PathBuf),
+    SetResultsView(ResultsView),
+    AdminRelaunchSucceeded,
+    AdminRelaunchCancelled,
+    AdminRelaunchFailed(String),
     RequestCancellation,
     ScanEvent(ScanEvent),
     RepairOutcome(RepairOutcome),
+    DismissMissingFileNotice,
     ScanWorkerClosed,
     RepairWorkerClosed,
 }
@@ -92,9 +165,16 @@ struct ApplicationState {
     selected_drives: Vec<PathBuf>,
     draft_selected_drives: Vec<PathBuf>,
     available_drives: Vec<PathBuf>,
+    scan_target: ScanTarget,
+    pending_scan_target: Option<ScanTarget>,
+    custom_picker_pending: bool,
+    pending_scan: Option<ScanRequest>,
+    pending_scan_kind: Option<ScanKind>,
+    pending_scan_filter_target: Option<ScanTarget>,
+    scan_start_pending: bool,
+    admin_relaunch_pending: bool,
     setup_consent: bool,
     setup_pending: bool,
-    drive_save_pending: bool,
     mode_scan_state: [bool; 2],
     active_mode: Mode,
     search: String,
@@ -110,10 +190,15 @@ struct ApplicationState {
     selection: Option<Entry>,
     active_job: Option<ActiveJob>,
     query_dirty: bool,
+    missing_file_notice: Option<String>,
     status_message: String,
     status_is_error: bool,
     warning_messages: Vec<String>,
     warning_overflow: usize,
+    results_view: ResultsView,
+    expanded_folders: HashSet<Vec<u8>>,
+    admin_status: AdminStatus,
+    close_after_relaunch: bool,
     effects: Vec<ApplicationEffect>,
 }
 
@@ -129,9 +214,16 @@ impl ApplicationState {
             draft_selected_drives: selected_drives.clone(),
             selected_drives,
             available_drives,
+            scan_target: ScanTarget::All,
+            pending_scan_target: None,
+            custom_picker_pending: false,
+            pending_scan: None,
+            pending_scan_kind: None,
+            pending_scan_filter_target: None,
+            scan_start_pending: false,
+            admin_relaunch_pending: false,
             setup_consent: false,
             setup_pending: false,
-            drive_save_pending: false,
             mode_scan_state,
             active_mode: Mode::Media,
             search: String::new(),
@@ -147,6 +239,7 @@ impl ApplicationState {
             selection: None,
             active_job: None,
             query_dirty: true,
+            missing_file_notice: None,
             status_message: if consent_given {
                 "Ready. No scan starts automatically.".to_owned()
             } else {
@@ -155,8 +248,29 @@ impl ApplicationState {
             status_is_error: false,
             warning_messages: Vec::new(),
             warning_overflow: 0,
+            results_view: ResultsView::FolderTree,
+            expanded_folders: HashSet::new(),
+            admin_status: AdminStatus::Standard,
+            close_after_relaunch: false,
             effects: Vec::new(),
         }
+    }
+
+    fn folder_is_expanded(&self, path: &Path) -> bool {
+        self.expanded_folders.contains(&path_key(path))
+    }
+
+    fn toggle_folder_expanded(&mut self, path: &Path) {
+        let key = path_key(path);
+        if !self.expanded_folders.remove(&key) {
+            self.expanded_folders.insert(key);
+        }
+    }
+
+    fn parent_filter_is(&self, path: &Path) -> bool {
+        self.parent_filter
+            .as_deref()
+            .is_some_and(|active| same_path(active, path))
     }
 
     fn requires_setup(&self) -> bool {
@@ -167,12 +281,19 @@ impl ApplicationState {
         self.active_job.is_some()
     }
 
-    fn mode_scanned(&self, mode: Mode) -> bool {
-        self.mode_scan_state[mode_index(mode)]
+    fn scan_controls_disabled(&self) -> bool {
+        self.is_busy()
+            || self.setup_pending
+            || self.custom_picker_pending
+            || self.pending_scan_target.is_some()
+            || self.pending_scan.is_some()
+            || self.scan_start_pending
+            || self.admin_relaunch_pending
+            || self.close_after_relaunch
     }
 
-    fn drive_selection_changed(&self) -> bool {
-        !same_path_list(&self.selected_drives, &self.draft_selected_drives)
+    fn mode_scanned(&self, mode: Mode) -> bool {
+        self.mode_scan_state[mode_index(mode)]
     }
 
     fn draft_drive_selected(&self, drive: &Path) -> bool {
@@ -220,8 +341,150 @@ impl ApplicationState {
         ((1..=9999).contains(&year) && (1..=12).contains(&month)).then_some((year, month))
     }
 
+    fn request_scan_target_persistence(&mut self, target: ScanTarget) {
+        if self.requires_setup() || self.scan_controls_disabled() {
+            return;
+        }
+        if matches!(&target, ScanTarget::Custom(_)) {
+            if let Err(message) = scan_request(self.active_mode, &target, &[]) {
+                self.set_status_error(format!("The selected scan target is invalid: {message}"));
+                return;
+            }
+        }
+        self.pending_scan_target = Some(target.clone());
+        self.effects
+            .push(ApplicationEffect::PersistScanTarget(target));
+    }
+
+    fn apply_scan_target(&mut self, target: ScanTarget) {
+        self.scan_target = target.clone();
+        self.align_scan_filters(&target);
+        match target {
+            ScanTarget::All => {
+                self.set_status("Scan target set to all available drives.");
+            }
+            ScanTarget::Custom(_) => self.set_status("Custom scan target saved."),
+        }
+        self.invalidate_query();
+    }
+
+    fn align_scan_filters(&mut self, target: &ScanTarget) {
+        match target {
+            ScanTarget::All => {
+                self.drive_filter = None;
+                self.parent_filter = None;
+            }
+            ScanTarget::Custom(path) => {
+                let drive = drive_root(path);
+                self.drive_filter = Some(drive.clone());
+                self.parent_filter = (!same_path(path, &drive)).then(|| path.clone());
+            }
+        }
+    }
+
+    fn request_full_scan(&mut self, kind: ScanKind) {
+        if self.requires_setup() || self.scan_controls_disabled() {
+            return;
+        }
+        let request =
+            match scan_request(self.active_mode, &self.scan_target, &self.available_drives) {
+                Ok(request) => request,
+                Err(message) => {
+                    self.set_status_error(format!("The scan request is invalid: {message}"));
+                    return;
+                }
+            };
+        let filter_target = match &self.scan_target {
+            ScanTarget::All => None,
+            ScanTarget::Custom(path) => Some(ScanTarget::Custom(path.clone())),
+        };
+        self.request_scan(request, kind, filter_target);
+    }
+
+    fn request_scan(
+        &mut self,
+        request: ScanRequest,
+        kind: ScanKind,
+        filter_target: Option<ScanTarget>,
+    ) {
+        if self.requires_setup() || self.scan_controls_disabled() {
+            return;
+        }
+        if request.mode != self.active_mode {
+            self.set_status_error("The scan request mode does not match the active mode.");
+            return;
+        }
+        match self.admin_status.clone() {
+            AdminStatus::Elevated => self.queue_scan_start(request, kind, filter_target),
+            AdminStatus::Standard => {
+                self.pending_scan = Some(request);
+                self.pending_scan_kind = Some(kind);
+                self.pending_scan_filter_target = filter_target;
+                self.set_status("Choose how to run this scan.");
+            }
+            AdminStatus::Unknown(message) => self.set_status_error(format!(
+                "The scan cannot start because Administrator status is unknown: {message}"
+            )),
+        }
+    }
+
+    fn queue_scan_start(
+        &mut self,
+        request: ScanRequest,
+        kind: ScanKind,
+        filter_target: Option<ScanTarget>,
+    ) {
+        if let Some(target) = filter_target {
+            self.align_scan_filters(&target);
+            self.page_index = 0;
+            self.selection = None;
+            self.query_dirty = true;
+        }
+        self.scan_start_pending = true;
+        self.effects
+            .push(ApplicationEffect::StartScan { request, kind });
+    }
+
+    fn begin_scan(&mut self, request: ScanRequest, kind: ScanKind) {
+        self.active_job = Some(ActiveJob::Scan {
+            mode: request.mode,
+            kind,
+            count: 0,
+            current_directory: None,
+            cancel_requested: false,
+        });
+        self.warning_messages.clear();
+        self.warning_overflow = 0;
+        self.status_is_error = false;
+        self.status_message = format!(
+            "Scanning {} mode with the previous live results still available...",
+            mode_label(request.mode)
+        );
+        self.effects.push(ApplicationEffect::SpawnScan(request));
+    }
+
     fn reduce(&mut self, action: ApplicationAction) {
         self.effects.clear();
+        if self.pending_scan.is_some()
+            && !matches!(
+                &action,
+                ApplicationAction::ConfirmStandardScan
+                    | ApplicationAction::ConfirmAdminScan
+                    | ApplicationAction::CancelScanPrompt
+            )
+        {
+            return;
+        }
+        if self.admin_relaunch_pending
+            && !matches!(
+                &action,
+                ApplicationAction::AdminRelaunchSucceeded
+                    | ApplicationAction::AdminRelaunchCancelled
+                    | ApplicationAction::AdminRelaunchFailed(_)
+            )
+        {
+            return;
+        }
         match action {
             ApplicationAction::SetSetupConsent(consent) => {
                 if !self.setup_pending {
@@ -229,7 +492,7 @@ impl ApplicationState {
                 }
             }
             ApplicationAction::ToggleDriveSelection(drive, selected) => {
-                if self.setup_pending || self.drive_save_pending {
+                if self.setup_pending {
                     return;
                 }
                 set_path_membership(&mut self.draft_selected_drives, drive, selected);
@@ -262,7 +525,7 @@ impl ApplicationState {
                 self.consent_given = true;
                 self.selected_drives = self.draft_selected_drives.clone();
                 self.set_status("Local-only consent and drive selection saved.");
-                self.start_full_scan(ScanKind::Full);
+                self.request_full_scan(ScanKind::Full);
             }
             ApplicationAction::SetupPersistenceFailed(message) => {
                 self.setup_pending = false;
@@ -270,35 +533,51 @@ impl ApplicationState {
                     "The setup could not be saved. Nothing was scanned: {message}"
                 ));
             }
-            ApplicationAction::RequestDriveSelectionSave => {
-                if self.drive_save_pending || self.is_busy() {
+            ApplicationAction::ChooseAll => {
+                self.request_scan_target_persistence(ScanTarget::All);
+            }
+            ApplicationAction::RequestCustomPicker => {
+                if self.requires_setup() || self.scan_controls_disabled() {
                     return;
                 }
-                self.drive_save_pending = true;
-                self.effects.push(ApplicationEffect::PersistDriveSelection {
-                    selected_drives: self.draft_selected_drives.clone(),
-                });
-                self.set_status("Saving drive selection...");
+                self.custom_picker_pending = true;
+                self.effects.push(ApplicationEffect::PickCustomFolder);
             }
-            ApplicationAction::DriveSelectionPersisted => {
-                if !self.drive_save_pending {
+            ApplicationAction::CustomPicked(path) => {
+                if !self.custom_picker_pending {
                     return;
                 }
-                self.drive_save_pending = false;
-                self.selected_drives = self.draft_selected_drives.clone();
-                self.set_status("Drive selection saved for future scans.");
+                self.custom_picker_pending = false;
+                self.request_scan_target_persistence(ScanTarget::Custom(path));
             }
-            ApplicationAction::DriveSelectionPersistenceFailed(message) => {
-                self.drive_save_pending = false;
-                self.set_status_error(format!("The drive selection could not be saved: {message}"));
+            ApplicationAction::CustomPickerCancelled => {
+                self.custom_picker_pending = false;
+            }
+            ApplicationAction::CustomPickerFailed(message) => {
+                self.custom_picker_pending = false;
+                self.set_status_error(format!("The folder picker failed: {message}"));
+            }
+            ApplicationAction::ScanTargetPersisted(target) => {
+                if self.pending_scan_target.as_ref() != Some(&target) {
+                    return;
+                }
+                self.pending_scan_target = None;
+                self.apply_scan_target(target);
+            }
+            ApplicationAction::ScanTargetPersistenceFailed(message) => {
+                if self.pending_scan_target.take().is_none() {
+                    return;
+                }
+                self.set_status_error(format!("The scan target could not be saved: {message}"));
             }
             ApplicationAction::SwitchMode(mode) => {
-                if mode == self.active_mode {
+                if mode == self.active_mode || self.scan_controls_disabled() {
                     return;
                 }
                 self.active_mode = mode;
                 self.category_filter = None;
                 self.parent_filter = None;
+                self.expanded_folders.clear();
                 self.results.clear();
                 self.total_results = 0;
                 self.invalidate_query();
@@ -393,10 +672,10 @@ impl ApplicationState {
                     .cloned();
             }
             ApplicationAction::RequestFullRescan => {
-                self.start_full_scan(ScanKind::Full);
+                self.request_full_scan(ScanKind::Full);
             }
             ApplicationAction::RequestFolderRescan => {
-                if self.requires_setup() || self.is_busy() {
+                if self.requires_setup() || self.scan_controls_disabled() {
                     return;
                 }
                 let Some(parent) = self
@@ -411,13 +690,81 @@ impl ApplicationState {
                     mode: self.active_mode,
                     scopes: vec![ScanScope::Recursive(parent)],
                 };
-                self.begin_scan(request, ScanKind::SelectedFolder);
+                self.request_scan(request, ScanKind::SelectedFolder, None);
+            }
+            ApplicationAction::RequestScan(request, kind, filter_target) => {
+                self.request_scan(request, kind, filter_target);
+            }
+            ApplicationAction::ConfirmStandardScan => {
+                let Some(request) = self.pending_scan.take() else {
+                    return;
+                };
+                let Some(kind) = self.pending_scan_kind.take() else {
+                    self.pending_scan_filter_target = None;
+                    self.set_status_error("The pending scan confirmation is incomplete.");
+                    return;
+                };
+                let filter_target = self.pending_scan_filter_target.take();
+                self.queue_scan_start(request, kind, filter_target);
+            }
+            ApplicationAction::ConfirmAdminScan => {
+                let Some(request) = self.pending_scan.take() else {
+                    return;
+                };
+                self.pending_scan_kind = None;
+                self.pending_scan_filter_target = None;
+                self.admin_relaunch_pending = true;
+                self.effects.push(ApplicationEffect::RelaunchAdmin(request));
+                self.set_status("Requesting Administrator permission for this scan...");
+            }
+            ApplicationAction::CancelScanPrompt => {
+                self.pending_scan = None;
+                self.pending_scan_kind = None;
+                self.pending_scan_filter_target = None;
+                self.set_status("Scan confirmation cancelled; no scan was started.");
             }
             ApplicationAction::OpenSelectedFile => {
                 self.start_selected_repair(RepairAction::OpenFile);
             }
+            ApplicationAction::OpenSelectedWith => {
+                self.start_selected_repair(RepairAction::OpenWith);
+            }
             ApplicationAction::OpenSelectedFolder => {
                 self.start_selected_repair(RepairAction::OpenContainingFolder);
+            }
+            ApplicationAction::OpenFilterFolder => {
+                if self.requires_setup() || self.scan_controls_disabled() {
+                    return;
+                }
+                let Some(folder) = self.parent_filter.clone() else {
+                    self.set_status_error("Select a folder in the tree before opening it.");
+                    return;
+                };
+                self.start_repair(RepairRequest::open_folder(self.active_mode, folder));
+            }
+            ApplicationAction::SelectTreeFolder(path) => {
+                if self.parent_filter_is(&path) {
+                    self.toggle_folder_expanded(&path);
+                } else {
+                    self.expanded_folders.insert(path_key(&path));
+                    self.parent_filter = Some(path);
+                    self.invalidate_query();
+                }
+            }
+            ApplicationAction::ToggleTreeFolder(path) => self.toggle_folder_expanded(&path),
+            ApplicationAction::SetResultsView(view) => self.results_view = view,
+            ApplicationAction::AdminRelaunchSucceeded => {
+                self.admin_relaunch_pending = false;
+                self.close_after_relaunch = true;
+                self.set_status("The elevated scan is starting; this window will close.");
+            }
+            ApplicationAction::AdminRelaunchCancelled => {
+                self.admin_relaunch_pending = false;
+                self.set_status("UAC was cancelled; Shiori continues without starting the scan.");
+            }
+            ApplicationAction::AdminRelaunchFailed(message) => {
+                self.admin_relaunch_pending = false;
+                self.set_status_error(format!("The elevated scan could not start: {message}"));
             }
             ApplicationAction::RequestCancellation => {
                 let Some(job) = self.active_job.as_mut() else {
@@ -440,6 +787,9 @@ impl ApplicationState {
             }
             ApplicationAction::ScanEvent(event) => self.handle_scan_event(event),
             ApplicationAction::RepairOutcome(outcome) => self.handle_repair_outcome(outcome),
+            ApplicationAction::DismissMissingFileNotice => {
+                self.missing_file_notice = None;
+            }
             ApplicationAction::ScanWorkerClosed => {
                 if matches!(&self.active_job, Some(ActiveJob::Scan { .. })) {
                     self.active_job = None;
@@ -459,72 +809,42 @@ impl ApplicationState {
         }
     }
 
-    fn start_full_scan(&mut self, kind: ScanKind) {
-        if self.requires_setup() || self.is_busy() {
-            return;
-        }
-        if self.selected_drives.is_empty() {
-            self.set_status_error("Select and save at least one drive before scanning.");
-            return;
-        }
-        let request = ScanRequest {
-            mode: self.active_mode,
-            scopes: self
-                .selected_drives
-                .iter()
-                .cloned()
-                .map(ScanScope::Recursive)
-                .collect(),
-        };
-        self.begin_scan(request, kind);
-    }
-
-    fn begin_scan(&mut self, request: ScanRequest, kind: ScanKind) {
-        if self.is_busy() {
-            return;
-        }
-        self.active_job = Some(ActiveJob::Scan {
-            mode: request.mode,
-            kind,
-            count: 0,
-            current_directory: None,
-            cancel_requested: false,
-        });
-        self.warning_messages.clear();
-        self.warning_overflow = 0;
-        self.status_is_error = false;
-        self.status_message = format!(
-            "Scanning {} mode with the previous live results still available...",
-            mode_label(request.mode)
-        );
-        self.effects.push(ApplicationEffect::StartScan(request));
-    }
-
     fn start_selected_repair(&mut self, action: RepairAction) {
-        if self.requires_setup() || self.is_busy() {
+        if self.requires_setup() || self.scan_controls_disabled() {
             return;
         }
         let Some(selection) = self.selection.as_ref() else {
             self.set_status_error("Select a result before opening it.");
             return;
         };
+        let path = selection.full_path.clone();
         let request = match action {
-            RepairAction::OpenFile => {
-                RepairRequest::open_file(self.active_mode, selection.full_path.clone())
-            }
+            RepairAction::OpenFile => RepairRequest::open_file(self.active_mode, path),
+            RepairAction::OpenWith => RepairRequest::open_with(self.active_mode, path),
             RepairAction::OpenContainingFolder => {
-                RepairRequest::open_containing_folder(self.active_mode, selection.full_path.clone())
+                RepairRequest::open_containing_folder(self.active_mode, path)
             }
+            RepairAction::OpenFolder => RepairRequest::open_folder(self.active_mode, path),
         };
+        self.start_repair(request);
+    }
+
+    fn start_repair(&mut self, request: RepairRequest) {
+        if self.requires_setup() || self.scan_controls_disabled() {
+            return;
+        }
+        self.missing_file_notice = None;
         self.active_job = Some(ActiveJob::Repair {
-            mode: self.active_mode,
-            action,
-            path: selection.full_path.clone(),
+            mode: request.mode,
+            action: request.action,
+            path: request.path.clone(),
             cancel_requested: false,
         });
-        self.set_status(match action {
+        self.set_status(match request.action {
             RepairAction::OpenFile => "Opening the selected file...",
-            RepairAction::OpenContainingFolder => "Opening the selected folder...",
+            RepairAction::OpenWith => "Starting the Open with chooser...",
+            RepairAction::OpenContainingFolder => "Opening the containing folder...",
+            RepairAction::OpenFolder => "Opening the folder...",
         });
         self.effects.push(ApplicationEffect::StartRepair(request));
     }
@@ -600,32 +920,47 @@ impl ApplicationState {
         let repaired_mode = *mode;
         self.active_job = None;
         match outcome {
-            RepairOutcome::Launched { action, path } => {
-                self.set_status(match action {
-                    RepairAction::OpenFile => {
-                        format!("Opened file '{}'.", path.display())
-                    }
-                    RepairAction::OpenContainingFolder => {
-                        format!("Opened folder '{}'.", path.display())
-                    }
-                });
+            outcome @ (RepairOutcome::Launched { .. } | RepairOutcome::OpenWithFallback { .. }) => {
+                self.set_status(outcome.to_string());
             }
-            RepairOutcome::ParentRefreshed { parent, report } => {
+            RepairOutcome::ParentRefreshed {
+                parent,
+                missing_file,
+                missing_file_removed,
+                report,
+            } => {
                 self.mode_scan_state[mode_index(repaired_mode)] = true;
-                self.set_status(format!(
-                    "Refreshed '{}': {} updated, {} removed. Open the file again.",
-                    parent.display(),
-                    report.upserted,
-                    report.removed
-                ));
+                if missing_file_removed {
+                    let notice = format!(
+                        "This file was deleted or does not exist: '{}'.",
+                        missing_file.display()
+                    );
+                    self.missing_file_notice = Some(notice.clone());
+                    self.set_status(notice);
+                } else {
+                    self.set_status(format!(
+                        "Refreshed '{}': {} updated, {} removed. '{}' remains indexed or could not be verified.",
+                        parent.display(),
+                        report.upserted,
+                        report.removed,
+                        missing_file.display()
+                    ));
+                }
                 self.query_dirty = true;
             }
             RepairOutcome::SubtreeRemoved {
                 missing_folder,
+                missing_file,
                 report,
             } => {
+                let notice = format!(
+                    "This file was deleted or does not exist: '{}'.",
+                    missing_file.display()
+                );
+                self.missing_file_notice = Some(notice.clone());
                 self.set_status(format!(
-                    "Removed {} indexed entries under missing folder '{}'.",
+                    "{} Removed {} indexed entries under missing folder '{}'.",
+                    notice,
                     report.removed,
                     missing_folder.display()
                 ));
@@ -672,29 +1007,106 @@ pub struct App {
     state: ApplicationState,
     scan_receiver: Option<Receiver<ScanEvent>>,
     repair_receiver: Option<Receiver<RepairOutcome>>,
+    picker_receiver: Option<Receiver<Result<Option<PathBuf>, String>>>,
     active_cancel: Option<Arc<AtomicBool>>,
+    close_requested: bool,
 }
 
 impl App {
-    pub fn new(startup: StartupState) -> Self {
-        match startup {
+    pub fn new(startup: StartupState, admin_status: AdminStatus) -> Self {
+        let mut app = match startup {
             StartupState::Failed(message) => Self::startup_failed(Some(message), None),
             StartupState::Ready(database_path) => match load_index_state(&database_path) {
                 Ok((index, state)) => {
-                    let mut app = Self {
-                        startup_error: None,
-                        database_path: Some(database_path),
-                        index: Some(index),
-                        state,
-                        scan_receiver: None,
-                        repair_receiver: None,
-                        active_cancel: None,
-                    };
-                    app.refresh_query_if_needed();
-                    app
+                    Self::from_loaded(database_path, index, state, admin_status.clone())
                 }
                 Err(message) => Self::startup_failed(Some(message), Some(database_path)),
             },
+            StartupState::ContinueScan {
+                database_path,
+                token,
+                requester_sid,
+                process_sid,
+            } => {
+                if admin_status != AdminStatus::Elevated {
+                    Self::startup_failed(
+                        Some(
+                            "The elevated scan handoff was rejected because this process is not running as Administrator."
+                                .to_owned(),
+                        ),
+                        Some(database_path),
+                    )
+                } else {
+                    match load_index_state(&database_path) {
+                        Ok((mut index, mut state)) => {
+                            match index.consume_scan_handoff(&token, &requester_sid, &process_sid) {
+                                Ok(request) => {
+                                    let filter_target =
+                                        match (&state.scan_target, request.scopes.as_slice()) {
+                                            (
+                                                ScanTarget::Custom(target),
+                                                [ScanScope::Recursive(path)],
+                                            ) if same_path(target, path) => {
+                                                Some(ScanTarget::Custom(path.clone()))
+                                            }
+                                            _ => None,
+                                        };
+                                    state.active_mode = request.mode;
+                                    let mut app = Self::from_loaded(
+                                        database_path,
+                                        index,
+                                        state,
+                                        admin_status.clone(),
+                                    );
+                                    app.dispatch(ApplicationAction::RequestScan(
+                                        request,
+                                        ScanKind::Full,
+                                        filter_target,
+                                    ));
+                                    app
+                                }
+                                Err(error) => Self::startup_failed(
+                                    Some(format!(
+                                        "The elevated scan handoff could not be validated: {error}"
+                                    )),
+                                    Some(database_path),
+                                ),
+                            }
+                        }
+                        Err(message) => Self::startup_failed(Some(message), Some(database_path)),
+                    }
+                }
+            }
+        };
+        if let AdminStatus::Unknown(message) = &admin_status {
+            app.state.set_status_error(format!(
+                "Administrator status could not be detected; Shiori continues normally: {message}"
+            ));
+        }
+        app.state.admin_status = admin_status;
+        if app.startup_error.is_none() {
+            let _ = app.refresh_query_if_needed();
+        }
+        app
+    }
+
+    fn from_loaded(
+        database_path: PathBuf,
+        index: Index,
+        mut state: ApplicationState,
+        admin_status: AdminStatus,
+    ) -> Self {
+        state.admin_status = admin_status;
+        Self {
+            startup_error: None,
+            database_path: Some(database_path),
+            index: Some(index),
+            state,
+            scan_receiver: None,
+            repair_receiver: None,
+            picker_receiver: None,
+            active_cancel: None,
+            close_requested: false,
         }
     }
 
@@ -706,7 +1118,9 @@ impl App {
             state: ApplicationState::new(false, Vec::new(), Vec::new(), [false, false]),
             scan_receiver: None,
             repair_receiver: None,
+            picker_receiver: None,
             active_cancel: None,
+            close_requested: false,
         }
     }
 
@@ -714,7 +1128,7 @@ impl App {
         self.state.reduce(action);
         let effects = std::mem::take(&mut self.state.effects);
         self.execute_effects(effects);
-        self.refresh_query_if_needed();
+        let _ = self.refresh_query_if_needed();
     }
 
     fn execute_effects(&mut self, effects: Vec<ApplicationEffect>) {
@@ -730,27 +1144,103 @@ impl App {
                     let follow_up_effects = std::mem::take(&mut self.state.effects);
                     self.execute_effects(follow_up_effects);
                 }
-                ApplicationEffect::PersistDriveSelection { selected_drives } => {
+                ApplicationEffect::PickCustomFolder => self.start_custom_folder_picker(),
+                ApplicationEffect::PersistScanTarget(target) => {
                     let persisted = match self.index.as_mut() {
                         Some(index) => index
-                            .set_selected_drives(&selected_drives)
+                            .set_scan_target(&target)
                             .map_err(|error| error.to_string()),
                         None => Err("the index is unavailable".to_owned()),
                     };
                     let follow_up = match persisted {
-                        Ok(()) => ApplicationAction::DriveSelectionPersisted,
-                        Err(message) => ApplicationAction::DriveSelectionPersistenceFailed(message),
+                        Ok(()) => ApplicationAction::ScanTargetPersisted(target),
+                        Err(message) => ApplicationAction::ScanTargetPersistenceFailed(message),
                     };
                     self.state.reduce(follow_up);
                     let follow_up_effects = std::mem::take(&mut self.state.effects);
                     self.execute_effects(follow_up_effects);
                 }
-                ApplicationEffect::StartScan(request) => self.start_scan_worker(request),
+                ApplicationEffect::StartScan { request, kind } => {
+                    self.state.scan_start_pending = false;
+                    let query_error = self.refresh_query_if_needed();
+                    self.state.begin_scan(request, kind);
+                    if let Some(message) = query_error {
+                        self.state.set_status_error(format!(
+                            "The scan started, but the filtered results could not refresh: {message}"
+                        ));
+                    }
+                    let follow_up_effects = std::mem::take(&mut self.state.effects);
+                    self.execute_effects(follow_up_effects);
+                }
+                ApplicationEffect::SpawnScan(request) => self.start_scan_worker(request),
                 ApplicationEffect::StartRepair(request) => self.start_repair_worker(request),
                 ApplicationEffect::CancelWorker => {
                     if let Some(cancel) = self.active_cancel.as_ref() {
                         cancel.store(true, Ordering::SeqCst);
                     }
+                }
+                ApplicationEffect::RelaunchAdmin(request) => {
+                    let follow_up = self.launch_elevated_scan(request);
+                    self.state.reduce(follow_up);
+                    let follow_up_effects = std::mem::take(&mut self.state.effects);
+                    self.execute_effects(follow_up_effects);
+                }
+            }
+        }
+    }
+
+    fn launch_elevated_scan(&mut self, request: ScanRequest) -> ApplicationAction {
+        let requester_sid = match current_user_sid() {
+            Ok(sid) => sid,
+            Err(error) => {
+                return ApplicationAction::AdminRelaunchFailed(format!(
+                    "the current Windows user SID could not be read: {error}"
+                ));
+            }
+        };
+        let token = match new_scan_handoff_token() {
+            Ok(token) => token,
+            Err(error) => {
+                return ApplicationAction::AdminRelaunchFailed(format!(
+                    "a one-time handoff token could not be generated: {error}"
+                ));
+            }
+        };
+        let save_result = match self.index.as_mut() {
+            Some(index) => index
+                .save_scan_handoff(&token, &requester_sid, &request)
+                .map_err(|error| error.to_string()),
+            None => Err("the local index is unavailable".to_owned()),
+        };
+        if let Err(message) = save_result {
+            return ApplicationAction::AdminRelaunchFailed(format!(
+                "the scan handoff could not be saved: {message}"
+            ));
+        }
+
+        match relaunch_as_admin(&token, &requester_sid) {
+            Ok(()) => ApplicationAction::AdminRelaunchSucceeded,
+            Err(error) => {
+                let cancelled = is_uac_cancelled(&error);
+                let failure = if cancelled {
+                    "UAC was cancelled".to_owned()
+                } else {
+                    format!("UAC launch failed: {error}")
+                };
+                let cleanup = match self.index.as_mut() {
+                    Some(index) => match index.discard_scan_handoff(&token) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err("the pending handoff token was not found".to_owned()),
+                        Err(error) => Err(error.to_string()),
+                    },
+                    None => Err("the local index is unavailable".to_owned()),
+                };
+                match (cancelled, cleanup) {
+                    (true, Ok(())) => ApplicationAction::AdminRelaunchCancelled,
+                    (false, Ok(())) => ApplicationAction::AdminRelaunchFailed(failure),
+                    (_, Err(cleanup_error)) => ApplicationAction::AdminRelaunchFailed(format!(
+                        "{failure}; pending handoff cleanup failed: {cleanup_error}"
+                    )),
                 }
             }
         }
@@ -764,6 +1254,20 @@ impl App {
         index
             .set_consent_and_selected_drives(true, selected_drives)
             .map_err(|error| error.to_string())
+    }
+
+    fn start_custom_folder_picker(&mut self) {
+        let (sender, receiver) = mpsc::channel();
+        match thread::Builder::new()
+            .name("shiori-folder-picker".to_owned())
+            .spawn(move || {
+                let _ = sender.send(crate::picker::pick_folder());
+            }) {
+            Ok(_) => self.picker_receiver = Some(receiver),
+            Err(error) => self
+                .state
+                .reduce(ApplicationAction::CustomPickerFailed(error.to_string())),
+        }
     }
 
     fn start_scan_worker(&mut self, request: ScanRequest) {
@@ -798,10 +1302,11 @@ impl App {
         let _worker = spawn_repair(request, database_path, sender, cancel);
     }
 
-    fn refresh_query_if_needed(&mut self) {
+    fn refresh_query_if_needed(&mut self) -> Option<String> {
         if self.state.is_busy() {
-            return;
+            return None;
         }
+        let mut failure = None;
         for _ in 0..2 {
             if !self.state.query_dirty {
                 break;
@@ -813,11 +1318,14 @@ impl App {
             };
             match result {
                 Ok(page) => self.state.reduce(ApplicationAction::PageLoaded(page)),
-                Err(message) => self
-                    .state
-                    .reduce(ApplicationAction::PageLoadFailed(message)),
+                Err(message) => {
+                    failure = Some(message.clone());
+                    self.state
+                        .reduce(ApplicationAction::PageLoadFailed(message));
+                }
             }
         }
+        failure
     }
 
     fn drain_worker_messages(&mut self, context: &egui::Context) {
@@ -888,6 +1396,25 @@ impl App {
             context.request_repaint();
         }
     }
+
+    fn drain_picker_messages(&mut self) {
+        let action = match self.picker_receiver.as_ref() {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(Ok(Some(path))) => Some(ApplicationAction::CustomPicked(path)),
+                Ok(Ok(None)) => Some(ApplicationAction::CustomPickerCancelled),
+                Ok(Err(message)) => Some(ApplicationAction::CustomPickerFailed(message)),
+                Err(TryRecvError::Disconnected) => Some(ApplicationAction::CustomPickerFailed(
+                    "the picker thread stopped without returning a result".to_owned(),
+                )),
+                Err(TryRecvError::Empty) => None,
+            },
+            None => return,
+        };
+        if let Some(action) = action {
+            self.picker_receiver = None;
+            self.dispatch(action);
+        }
+    }
 }
 
 fn load_index_state(database_path: &Path) -> Result<(Index, ApplicationState), String> {
@@ -899,6 +1426,10 @@ fn load_index_state(database_path: &Path) -> Result<(Index, ApplicationState), S
     let selected_drives = index
         .selected_drives()
         .map_err(|error| format!("The selected drives could not be read: {error}"))?;
+    let scan_target = index
+        .scan_target()
+        .map_err(|error| format!("The scan target could not be read: {error}"))?
+        .unwrap_or(ScanTarget::All);
     let media_scanned = index
         .scan_state(Mode::Media)
         .map_err(|error| format!("Media scan state could not be read: {error}"))?
@@ -907,12 +1438,14 @@ fn load_index_state(database_path: &Path) -> Result<(Index, ApplicationState), S
         .scan_state(Mode::Docs)
         .map_err(|error| format!("Docs scan state could not be read: {error}"))?
         .is_some();
-    let state = ApplicationState::new(
+    let mut state = ApplicationState::new(
         consent_given,
         selected_drives,
         available_drive_roots(),
         [media_scanned, docs_scanned],
     );
+    state.scan_target = scan_target.clone();
+    state.align_scan_filters(&scan_target);
     Ok((index, state))
 }
 
@@ -947,12 +1480,6 @@ fn same_path(left: &Path, right: &Path) -> bool {
     path_key(left) == path_key(right)
 }
 
-fn same_path_list(left: &[PathBuf], right: &[PathBuf]) -> bool {
-    left.len() == right.len()
-        && left.iter().all(|path| contains_path(right, path))
-        && right.iter().all(|path| contains_path(left, path))
-}
-
 fn set_path_membership(paths: &mut Vec<PathBuf>, path: PathBuf, selected: bool) {
     if selected {
         if !contains_path(paths, &path) {
@@ -963,65 +1490,180 @@ fn set_path_membership(paths: &mut Vec<PathBuf>, path: PathBuf, selected: bool) 
     }
 }
 
-fn draw_mode_selector(
+fn draw_top_bar(
     ui: &mut egui::Ui,
+    state: &ApplicationState,
+    show_modes: bool,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.heading("Shiori");
+        if show_modes {
+            ui.separator();
+            for mode in [Mode::Media, Mode::Docs] {
+                if ui
+                    .add_enabled_ui(!state.scan_controls_disabled(), |ui| {
+                        ui.selectable_label(state.active_mode == mode, mode_label(mode))
+                    })
+                    .inner
+                    .clicked()
+                {
+                    actions.push(ApplicationAction::SwitchMode(mode));
+                }
+            }
+        }
+        draw_admin_status(ui, &state.admin_status);
+    });
+}
+
+fn draw_scan_confirmation(
+    context: &egui::Context,
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    ui.horizontal(|ui| {
-        ui.label("Mode");
-        if ui
-            .selectable_label(state.active_mode == Mode::Media, "Media")
-            .clicked()
-        {
-            actions.push(ApplicationAction::SwitchMode(Mode::Media));
+    if state.pending_scan.is_none() {
+        return;
+    }
+
+    let mut open = true;
+    egui::Window::new("Confirm scan")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .open(&mut open)
+        .show(context, |ui| {
+            ui.label("Choose how to run this scan:");
+            if ui.button("Full Scan (Administrator)").clicked() {
+                actions.push(ApplicationAction::ConfirmAdminScan);
+            }
+            if ui.button("Standard Scan").clicked() {
+                actions.push(ApplicationAction::ConfirmStandardScan);
+            }
+            if ui.button("Cancel").clicked() {
+                actions.push(ApplicationAction::CancelScanPrompt);
+            }
+        });
+    if !open {
+        actions.push(ApplicationAction::CancelScanPrompt);
+    }
+}
+
+fn draw_missing_file_notice(
+    context: &egui::Context,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    let Some(notice) = state.missing_file_notice.as_deref() else {
+        return;
+    };
+
+    let mut open = true;
+    egui::Window::new("File no longer available")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .open(&mut open)
+        .show(context, |ui| {
+            ui.label(notice);
+            if ui.button("Dismiss").clicked() {
+                actions.push(ApplicationAction::DismissMissingFileNotice);
+            }
+        });
+    if !open {
+        actions.push(ApplicationAction::DismissMissingFileNotice);
+    }
+}
+
+fn draw_admin_status(ui: &mut egui::Ui, status: &AdminStatus) {
+    match status {
+        AdminStatus::Elevated => {
+            ui.colored_label(egui::Color32::from_rgb(40, 140, 70), status.label());
         }
-        if ui
-            .selectable_label(state.active_mode == Mode::Docs, "Docs")
-            .clicked()
-        {
-            actions.push(ApplicationAction::SwitchMode(Mode::Docs));
+        AdminStatus::Standard => {
+            ui.label(status.label());
+        }
+        AdminStatus::Unknown(message) => {
+            ui.colored_label(ERROR_COLOR, status.label())
+                .on_hover_text(message.as_str());
+        }
+    }
+}
+
+fn draw_status_bar(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    show_message: bool,
+    show_results: bool,
+) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.label(state.admin_status.label());
+        if show_results {
+            ui.separator();
+            ui.label(page_summary(state));
+        }
+        ui.separator();
+        ui.label(match &state.active_job {
+            Some(ActiveJob::Scan { .. }) => "Scanning",
+            Some(ActiveJob::Repair { .. }) => "Opening",
+            None => "Idle",
+        });
+        if show_message {
+            ui.separator();
+            let text = egui::RichText::new(state.status_message.as_str());
+            let text = if state.status_is_error {
+                text.color(ERROR_COLOR)
+            } else {
+                text
+            };
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(text).truncate())
+                    .on_hover_text(state.status_message.as_str());
+            });
         }
     });
 }
 
-fn draw_status(ui: &mut egui::Ui, state: &ApplicationState) {
-    if state.status_is_error {
-        ui.colored_label(
-            egui::Color32::from_rgb(190, 45, 45),
-            state.status_message.as_str(),
-        );
+fn page_summary(state: &ApplicationState) -> String {
+    let (current, last) = if state.total_results == 0 {
+        (0, 0)
     } else {
-        ui.label(state.status_message.as_str());
+        (state.page_index + 1, state.last_page_index() + 1)
+    };
+    format!(
+        "{} result(s) | page {current} of {last}",
+        state.total_results
+    )
+}
+
+fn draw_warnings(ui: &mut egui::Ui, state: &ApplicationState) {
+    if state.warning_messages.is_empty() {
+        return;
     }
-    if !state.warning_messages.is_empty() {
-        ui.collapsing(
-            format!(
-                "Warnings ({})",
-                state.warning_messages.len() + state.warning_overflow
-            ),
-            |ui| {
-                for warning in &state.warning_messages {
-                    ui.label(warning.as_str());
-                }
-                if state.warning_overflow > 0 {
-                    ui.label(format!(
-                        "…and {} additional warning(s).",
-                        state.warning_overflow
-                    ));
-                }
-            },
-        );
-    }
+    ui.collapsing(
+        format!(
+            "Warnings ({})",
+            state.warning_messages.len() + state.warning_overflow
+        ),
+        |ui| {
+            for warning in &state.warning_messages {
+                ui.label(warning.as_str());
+            }
+            if state.warning_overflow > 0 {
+                ui.label(format!(
+                    "…and {} additional warning(s).",
+                    state.warning_overflow
+                ));
+            }
+        },
+    );
 }
 
 fn draw_setup(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<ApplicationAction>) {
     ui.heading("First-run setup");
     ui.label(CONSENT_COPY);
     ui.separator();
-    draw_mode_selector(ui, state, actions);
     ui.label(format!(
-        "The first scan will index only {} files.",
+        "The first scan will index only {} files. Use the mode switch in the top bar to change it.",
         mode_label(state.active_mode)
     ));
 
@@ -1038,10 +1680,7 @@ fn draw_setup(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<App
 
     ui.heading("Select drives");
     if state.available_drives.is_empty() {
-        ui.colored_label(
-            egui::Color32::from_rgb(190, 45, 45),
-            "No drive roots are currently available.",
-        );
+        ui.colored_label(ERROR_COLOR, "No drive roots are currently available.");
     } else {
         for drive in &state.available_drives {
             let mut selected = state.draft_drive_selected(drive);
@@ -1072,154 +1711,140 @@ fn draw_setup(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<App
         actions.push(ApplicationAction::ConfirmSetup);
     }
     ui.label("Consent and drive choices are persisted only after this confirmation.");
-    ui.separator();
-    draw_status(ui, state);
 }
 
 fn draw_main(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<ApplicationAction>) {
-    draw_mode_selector(ui, state, actions);
-    ui.label(if state.mode_scanned(state.active_mode) {
-        format!("{} mode has been scanned.", mode_label(state.active_mode))
-    } else {
-        format!(
-            "{} mode has not been scanned. Run an explicit full rescan to index it.",
-            mode_label(state.active_mode)
-        )
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let control_height = (ui.available_height() * 0.42)
+            .clamp(56.0, 210.0)
+            .min(ui.available_height());
+        egui::ScrollArea::vertical()
+            .max_height(control_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                draw_scan_filter_bar(ui, state, actions);
+                draw_worker_controls(ui, state, actions);
+            });
     });
+    draw_warnings(ui, state);
+    ui.add_space(4.0);
+    draw_results_toolbar(ui, state, actions);
     ui.separator();
-
-    draw_drive_selection(ui, state, actions);
-    draw_filter_controls(ui, state, actions);
-    draw_worker_controls(ui, state, actions);
-    draw_result_actions(ui, state, actions);
-    draw_result_page(ui, state, actions);
-    ui.separator();
-    draw_status(ui, state);
+    draw_results(ui, state, actions);
 }
 
-fn draw_drive_selection(
+fn draw_scan_filter_bar(
     ui: &mut egui::Ui,
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    ui.collapsing("Scan drive selection", |ui| {
-        let paths: Vec<PathBuf> = {
-            let mut paths = state.available_drives.clone();
-            for selected in &state.draft_selected_drives {
-                if !contains_path(&paths, selected) {
-                    paths.push(selected.clone());
-                }
-            }
-            paths
-        };
-        if paths.is_empty() {
-            ui.label("No available drive roots were reported by Windows.");
-        }
-        for drive in paths {
-            let mut selected = state.draft_drive_selected(&drive);
-            if ui
-                .checkbox(&mut selected, drive.display().to_string())
-                .changed()
-            {
-                actions.push(ApplicationAction::ToggleDriveSelection(drive, selected));
-            }
-        }
-        if ui
-            .add_enabled(
-                !state.drive_save_pending && !state.is_busy(),
-                egui::Button::new("Save drive selection"),
-            )
-            .clicked()
-        {
-            actions.push(ApplicationAction::RequestDriveSelectionSave);
-        }
-        if state.drive_selection_changed() {
-            ui.label("Unsaved drive changes will not be used by scans.");
-        }
-    });
-}
-
-fn draw_filter_controls(
-    ui: &mut egui::Ui,
-    state: &ApplicationState,
-    actions: &mut Vec<ApplicationAction>,
-) {
-    ui.heading("Search and filters");
     let mut search = state.search.clone();
-    ui.horizontal(|ui| {
-        ui.label("Search");
+    let mut year = state.month_year.clone();
+    let mut month = state.month_number.clone();
+    ui.horizontal_wrapped(|ui| {
         if ui
             .add(
                 egui::TextEdit::singleline(&mut search)
-                    .desired_width(360.0)
+                    .desired_width(150.0)
                     .hint_text("Name, extension, or path"),
             )
             .changed()
         {
             actions.push(ApplicationAction::SetSearch(search));
         }
-    });
 
-    ui.horizontal(|ui| {
-        ui.label("Category");
-        if ui
-            .selectable_label(state.category_filter.is_none(), "All")
-            .clicked()
-        {
-            actions.push(ApplicationAction::SetCategory(None));
-        }
         let categories: &[Category] = match state.active_mode {
             Mode::Media => &[Category::Image, Category::Video],
             Mode::Docs => &[Category::Document],
         };
-        for category in categories {
-            if ui
-                .selectable_label(
-                    state.category_filter == Some(*category),
-                    category_label(*category),
-                )
-                .clicked()
-            {
-                actions.push(ApplicationAction::SetCategory(Some(*category)));
-            }
-        }
-    });
+        egui::ComboBox::from_label("Type")
+            .selected_text(state.category_filter.map(category_label).unwrap_or("All"))
+            .width(78.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(state.category_filter.is_none(), "All")
+                    .clicked()
+                {
+                    actions.push(ApplicationAction::SetCategory(None));
+                }
+                for category in categories {
+                    if ui
+                        .selectable_label(
+                            state.category_filter == Some(*category),
+                            category_label(*category),
+                        )
+                        .clicked()
+                    {
+                        actions.push(ApplicationAction::SetCategory(Some(*category)));
+                    }
+                }
+            });
 
-    ui.horizontal(|ui| {
-        ui.label("Drive");
-        if ui
-            .selectable_label(state.drive_filter.is_none(), "All")
-            .clicked()
-        {
-            actions.push(ApplicationAction::SetDriveFilter(None));
-        }
-        for drive in state.filter_drives() {
-            let selected = state
-                .drive_filter
-                .as_ref()
-                .is_some_and(|filter| same_path(filter, &drive));
-            if ui
-                .selectable_label(selected, drive.display().to_string())
-                .clicked()
-            {
-                actions.push(ApplicationAction::SetDriveFilter(Some(drive)));
-            }
-        }
-    });
+        let drives = state.filter_drives();
+        let selected_drive = state
+            .drive_filter
+            .as_ref()
+            .map(|drive| drive.display().to_string())
+            .unwrap_or_else(|| "All drives".to_owned());
+        egui::ComboBox::from_label("Drive")
+            .selected_text(selected_drive)
+            .width(84.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(state.drive_filter.is_none(), "All drives")
+                    .clicked()
+                {
+                    actions.push(ApplicationAction::SetDriveFilter(None));
+                }
+                for drive in drives {
+                    let selected = state
+                        .drive_filter
+                        .as_ref()
+                        .is_some_and(|filter| same_path(filter, &drive));
+                    if ui
+                        .selectable_label(selected, drive.display().to_string())
+                        .clicked()
+                    {
+                        actions.push(ApplicationAction::SetDriveFilter(Some(drive)));
+                    }
+                }
+            });
 
-    ui.horizontal(|ui| {
-        ui.label("Parent");
-        ui.label(
-            state
-                .parent_filter
-                .as_deref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "All folders".to_owned()),
-        );
+        ui.label("Month");
+        let year_changed = ui
+            .add(
+                egui::TextEdit::singleline(&mut year)
+                    .desired_width(44.0)
+                    .hint_text("YYYY"),
+            )
+            .changed();
+        ui.label("-");
+        let month_changed = ui
+            .add(
+                egui::TextEdit::singleline(&mut month)
+                    .desired_width(30.0)
+                    .hint_text("MM"),
+            )
+            .changed();
+        if year_changed || month_changed {
+            actions.push(ApplicationAction::SetMonthFilter { year, month });
+        }
+
+        let folder_label = state
+            .parent_filter
+            .as_deref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "All folders".to_owned());
+        ui.add_sized(
+            [150.0, ui.spacing().interact_size.y],
+            egui::Label::new(folder_label.clone()).truncate(),
+        )
+        .on_hover_text(folder_label);
         if ui
             .add_enabled(
-                state.selection.is_some(),
-                egui::Button::new("Use selected result's folder"),
+                state.selection.is_some() && !state.scan_controls_disabled(),
+                egui::Button::new("Use selected folder"),
             )
             .clicked()
         {
@@ -1231,41 +1856,97 @@ fn draw_filter_controls(
                 actions.push(ApplicationAction::SetParentFilter(Some(parent)));
             }
         }
-        if ui.button("Clear parent").clicked() {
-            actions.push(ApplicationAction::SetParentFilter(None));
+        if state.parent_filter.is_some() {
+            if ui
+                .add_enabled(
+                    !state.scan_controls_disabled(),
+                    egui::Button::new("Open folder"),
+                )
+                .clicked()
+            {
+                actions.push(ApplicationAction::OpenFilterFolder);
+            }
+            if ui.button("Clear folder").clicked() {
+                actions.push(ApplicationAction::SetParentFilter(None));
+            }
         }
-    });
+        if ui.button("Clear all filters").clicked() {
+            actions.push(ApplicationAction::ClearFilters);
+        }
 
-    let mut year = state.month_year.clone();
-    let mut month = state.month_number.clone();
-    ui.horizontal(|ui| {
-        ui.label("Modified month");
-        let year_changed = ui
-            .add(
-                egui::TextEdit::singleline(&mut year)
-                    .desired_width(52.0)
-                    .hint_text("YYYY"),
+        ui.separator();
+        let target_controls_enabled = !state.scan_controls_disabled();
+        if ui
+            .add_enabled_ui(target_controls_enabled, |ui| {
+                ui.selectable_label(matches!(&state.scan_target, ScanTarget::All), "All")
+            })
+            .inner
+            .clicked()
+        {
+            actions.push(ApplicationAction::ChooseAll);
+        }
+        if ui
+            .add_enabled(target_controls_enabled, egui::Button::new("Custom..."))
+            .clicked()
+        {
+            actions.push(ApplicationAction::RequestCustomPicker);
+        }
+
+        let target_label = match &state.scan_target {
+            ScanTarget::All => "All available drives".to_owned(),
+            ScanTarget::Custom(path) => path.display().to_string(),
+        };
+        ui.add_sized(
+            [150.0, ui.spacing().interact_size.y],
+            egui::Label::new(target_label.clone()).truncate(),
+        )
+        .on_hover_text(target_label);
+
+        if matches!(&state.active_job, Some(ActiveJob::Scan { .. })) {
+            if let Some(ActiveJob::Scan {
+                cancel_requested, ..
+            }) = &state.active_job
+            {
+                if ui
+                    .add_enabled(!*cancel_requested, egui::Button::new("Cancel"))
+                    .clicked()
+                {
+                    actions.push(ApplicationAction::RequestCancellation);
+                }
+            }
+        } else if ui
+            .add_enabled(
+                !state.scan_controls_disabled()
+                    && match &state.scan_target {
+                        ScanTarget::All => !state.available_drives.is_empty(),
+                        ScanTarget::Custom(_) => true,
+                    },
+                egui::Button::new(if state.mode_scanned(state.active_mode) {
+                    "Rescan"
+                } else {
+                    "Scan"
+                }),
             )
-            .changed();
-        ui.label("-");
-        let month_changed = ui
-            .add(
-                egui::TextEdit::singleline(&mut month)
-                    .desired_width(36.0)
-                    .hint_text("MM"),
+            .clicked()
+        {
+            actions.push(ApplicationAction::RequestFullRescan);
+        }
+
+        if ui
+            .add_enabled(
+                state.selection.is_some()
+                    && !state.scan_controls_disabled()
+                    && state.pending_scan_target.is_none(),
+                egui::Button::new("Rescan selected folder"),
             )
-            .changed();
-        if year_changed || month_changed {
-            actions.push(ApplicationAction::SetMonthFilter { year, month });
+            .clicked()
+        {
+            actions.push(ApplicationAction::RequestFolderRescan);
         }
     });
     if let Some(error) = &state.month_filter_error {
-        ui.colored_label(egui::Color32::from_rgb(190, 45, 45), error.as_str());
+        ui.colored_label(ERROR_COLOR, error.as_str());
     }
-    if ui.button("Clear all filters").clicked() {
-        actions.push(ApplicationAction::ClearFilters);
-    }
-    ui.separator();
 }
 
 fn draw_worker_controls(
@@ -1279,10 +1960,10 @@ fn draw_worker_controls(
             kind,
             count,
             current_directory,
-            cancel_requested,
+            ..
         }) => {
             let scope = match kind {
-                ScanKind::Full => "selected drives",
+                ScanKind::Full => "scan target and descendants",
                 ScanKind::SelectedFolder => "selected folder and descendants",
             };
             ui.label(format!(
@@ -1296,12 +1977,6 @@ fn draw_worker_controls(
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|| "starting".to_owned())
             ));
-            if ui
-                .add_enabled(!*cancel_requested, egui::Button::new("Cancel scan"))
-                .clicked()
-            {
-                actions.push(ApplicationAction::RequestCancellation);
-            }
         }
         Some(ActiveJob::Repair {
             mode,
@@ -1317,6 +1992,13 @@ fn draw_worker_controls(
                         path.display()
                     )
                 }
+                RepairAction::OpenWith => {
+                    format!(
+                        "Choosing an app for {} file: {}",
+                        mode_label(*mode),
+                        path.display()
+                    )
+                }
                 RepairAction::OpenContainingFolder => {
                     format!(
                         "Opening containing folder for {} file: {}",
@@ -1324,6 +2006,7 @@ fn draw_worker_controls(
                         path.display()
                     )
                 }
+                RepairAction::OpenFolder => format!("Opening folder: {}", path.display()),
             });
             if ui
                 .add_enabled(!*cancel_requested, egui::Button::new("Cancel open/repair"))
@@ -1336,87 +2019,54 @@ fn draw_worker_controls(
     }
 }
 
-fn draw_result_actions(
+fn draw_results_toolbar(
     ui: &mut egui::Ui,
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                !state.is_busy()
-                    && !state.selected_drives.is_empty()
-                    && !state.drive_selection_changed(),
-                egui::Button::new(format!(
-                    "{} — selected drives",
-                    if state.mode_scanned(state.active_mode) {
-                        "Full rescan"
-                    } else {
-                        "Initial scan"
-                    }
-                )),
-            )
-            .clicked()
-        {
-            actions.push(ApplicationAction::RequestFullRescan);
+    ui.horizontal_wrapped(|ui| {
+        for (view, label) in [
+            (ResultsView::FolderTree, "Folder Tree"),
+            (ResultsView::FlatList, "Flat List"),
+        ] {
+            if ui
+                .selectable_label(state.results_view == view, label)
+                .clicked()
+            {
+                actions.push(ApplicationAction::SetResultsView(view));
+            }
         }
+
+        ui.separator();
+        let can_open = state.selection.is_some() && !state.scan_controls_disabled();
         if ui
-            .add_enabled(
-                state.selection.is_some() && !state.is_busy(),
-                egui::Button::new("Open File"),
-            )
+            .add_enabled(can_open, egui::Button::new("Open"))
+            .on_hover_text("Open with the default app; falls back to Open with… if none is set.")
             .clicked()
         {
             actions.push(ApplicationAction::OpenSelectedFile);
         }
         if ui
-            .add_enabled(
-                state.selection.is_some() && !state.is_busy(),
-                egui::Button::new("Open Folder"),
-            )
+            .add_enabled(can_open, egui::Button::new("Open with…"))
+            .clicked()
+        {
+            actions.push(ApplicationAction::OpenSelectedWith);
+        }
+        if ui
+            .add_enabled(can_open, egui::Button::new("Open containing folder"))
             .clicked()
         {
             actions.push(ApplicationAction::OpenSelectedFolder);
         }
-        if ui
-            .add_enabled(
-                state.selection.is_some() && !state.is_busy(),
-                egui::Button::new("Rescan Selected Folder"),
-            )
-            .clicked()
-        {
-            actions.push(ApplicationAction::RequestFolderRescan);
-        }
-    });
-}
 
-fn draw_result_page(
-    ui: &mut egui::Ui,
-    state: &ApplicationState,
-    actions: &mut Vec<ApplicationAction>,
-) {
-    ui.horizontal(|ui| {
-        ui.label(format!(
-            "{} result(s) — page {} of {} — showing up to {}",
-            state.total_results,
-            if state.total_results == 0 {
-                0
-            } else {
-                state.page_index + 1
-            },
-            if state.total_results == 0 {
-                0
-            } else {
-                state.last_page_index() + 1
-            },
-            PAGE_SIZE
-        ));
+        ui.separator();
         if ui
             .add_enabled(state.page_index > 0, egui::Button::new("Previous"))
             .clicked()
         {
             actions.push(ApplicationAction::PreviousPage);
         }
+        ui.label(page_summary(state));
         if ui
             .add_enabled(
                 state.page_index < state.last_page_index(),
@@ -1427,7 +2077,9 @@ fn draw_result_page(
             actions.push(ApplicationAction::NextPage);
         }
     });
+}
 
+fn draw_results(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<ApplicationAction>) {
     if state.results.is_empty() {
         ui.label(if state.mode_scanned(state.active_mode) {
             "No indexed results match the current filters."
@@ -1437,69 +2089,240 @@ fn draw_result_page(
         return;
     }
 
-    egui::ScrollArea::vertical()
+    egui::ScrollArea::both()
         .auto_shrink([false, false])
-        .max_height(430.0)
-        .show(ui, |ui| {
-            egui::Grid::new("shiori_result_grid")
-                .striped(true)
-                .num_columns(6)
-                .show(ui, |ui| {
-                    ui.label("File");
-                    ui.label("Category");
-                    ui.label("Extension");
-                    ui.label("Size (bytes)");
-                    ui.label("Modified (Unix seconds)");
-                    ui.label("Parent");
-                    ui.end_row();
-
-                    for entry in &state.results {
-                        let response = ui.selectable_label(
-                            state.result_selected(entry),
-                            entry.file_name.to_string_lossy().into_owned(),
-                        );
-                        if response.clicked() {
-                            actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
-                        }
-                        if response.double_clicked() {
-                            actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
-                            actions.push(ApplicationAction::OpenSelectedFile);
-                        }
-                        ui.label(category_label(entry.category));
-                        ui.label(entry.extension.as_str());
-                        ui.label(entry.size_bytes.to_string());
-                        ui.label(entry.modified_timestamp.to_string());
-                        ui.label(entry.parent_folder.display().to_string());
-                        ui.end_row();
-                    }
-                });
+        .show(ui, |ui| match state.results_view {
+            ResultsView::FolderTree => draw_folder_tree(ui, state, actions),
+            ResultsView::FlatList => draw_flat_list(ui, state, actions),
         });
+}
+
+fn draw_header_row(ui: &mut egui::Ui, headers: &[&str]) {
+    for header in headers {
+        ui.strong(*header);
+    }
+    ui.end_row();
+}
+
+fn draw_folder_tree(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    let roots = build_folder_tree(&state.results);
+    ui.weak("The tree reflects this filtered page, not every folder on disk.");
+    egui::Grid::new("shiori_folder_tree")
+        .striped(true)
+        .num_columns(4)
+        .show(ui, |ui| {
+            draw_header_row(ui, &["Name", "Size", "Modified", "Type"]);
+            for root in &roots {
+                draw_tree_node(ui, root, 0, state, actions);
+            }
+        });
+}
+
+/// Collapses a chain of folders that contain only one subfolder and no files into one row,
+/// returning the combined label and the deepest folder in the chain.
+fn compact_folder_chain(node: &FolderTreeNode) -> (String, &FolderTreeNode) {
+    let mut label = node.name.to_string_lossy().into_owned();
+    let mut current = node;
+    while current.files.is_empty() && current.folders.len() == 1 {
+        current = &current.folders[0];
+        if !label.ends_with(['\\', '/']) {
+            label.push(std::path::MAIN_SEPARATOR);
+        }
+        label.push_str(&current.name.to_string_lossy());
+    }
+    (label, current)
+}
+
+fn draw_tree_node(
+    ui: &mut egui::Ui,
+    node: &FolderTreeNode,
+    depth: usize,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    let (label, node) = compact_folder_chain(node);
+    let expanded = state.folder_is_expanded(&node.path);
+    ui.horizontal(|ui| {
+        ui.add_space(depth as f32 * TREE_INDENT);
+        if ui
+            .small_button(egui::RichText::new(if expanded { "v" } else { ">" }).monospace())
+            .on_hover_text(if expanded { "Collapse" } else { "Expand" })
+            .clicked()
+        {
+            actions.push(ApplicationAction::ToggleTreeFolder(node.path.clone()));
+        }
+        if ui
+            .selectable_label(
+                state.parent_filter_is(&node.path),
+                egui::RichText::new(label).strong(),
+            )
+            .on_hover_text("Filter results to this folder and its subfolders.")
+            .clicked()
+        {
+            actions.push(ApplicationAction::SelectTreeFolder(node.path.clone()));
+        }
+    });
+    ui.weak(format!("{} file(s) on this page", node.file_count()));
+    ui.label("");
+    ui.label("Folder");
+    ui.end_row();
+
+    if !expanded {
+        return;
+    }
+    for child in &node.folders {
+        draw_tree_node(ui, child, depth + 1, state, actions);
+    }
+    let file_indent = (depth + 1) as f32 * TREE_INDENT + TREE_INDENT;
+    for entry in &node.files {
+        draw_file_name_cell(ui, entry, file_indent, state, actions);
+        draw_metadata_cells(ui, entry);
+        ui.end_row();
+    }
+}
+
+fn draw_flat_list(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    egui::Grid::new("shiori_result_grid")
+        .striped(true)
+        .num_columns(5)
+        .show(ui, |ui| {
+            draw_header_row(ui, &["Name", "Size", "Modified", "Type", "Folder"]);
+            for entry in &state.results {
+                draw_file_name_cell(ui, entry, 0.0, state, actions);
+                draw_metadata_cells(ui, entry);
+                ui.label(entry.parent_folder.display().to_string());
+                ui.end_row();
+            }
+        });
+}
+
+fn draw_file_name_cell(
+    ui: &mut egui::Ui,
+    entry: &Entry,
+    indent: f32,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    ui.horizontal(|ui| {
+        ui.add_space(indent);
+        let response = ui
+            .selectable_label(
+                state.result_selected(entry),
+                entry.file_name.to_string_lossy().into_owned(),
+            )
+            .on_hover_text(entry.full_path.display().to_string());
+        if response.clicked() {
+            actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
+        }
+        if response.double_clicked() {
+            actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
+            actions.push(ApplicationAction::OpenSelectedFile);
+        }
+        response.context_menu(|ui| {
+            let enabled = !state.is_busy();
+            for (label, action) in [
+                ("Open", ApplicationAction::OpenSelectedFile),
+                ("Open with…", ApplicationAction::OpenSelectedWith),
+                (
+                    "Open containing folder",
+                    ApplicationAction::OpenSelectedFolder,
+                ),
+            ] {
+                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                    actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
+                    actions.push(action);
+                    ui.close_menu();
+                }
+            }
+        });
+    });
+}
+
+fn draw_metadata_cells(ui: &mut egui::Ui, entry: &Entry) {
+    ui.label(format_size(entry.size_bytes))
+        .on_hover_text(format!("{} bytes", entry.size_bytes));
+    match format_modified(entry.modified_timestamp) {
+        Ok(modified) => {
+            ui.label(modified);
+        }
+        Err(error) => {
+            ui.colored_label(ERROR_COLOR, "Invalid date")
+                .on_hover_text(format!(
+                    "Unix time {} could not be converted: {error}",
+                    entry.modified_timestamp
+                ));
+        }
+    }
+    ui.label(if entry.extension.is_empty() {
+        category_label(entry.category).to_owned()
+    } else {
+        format!(
+            "{} ({})",
+            category_label(entry.category),
+            entry.extension.to_ascii_uppercase()
+        )
+    });
 }
 
 impl eframe::App for App {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_messages(context);
+        self.drain_picker_messages();
         let mut actions = Vec::new();
+        let started = self.startup_error.is_none();
 
-        egui::CentralPanel::default().show(context, |ui| {
-            ui.heading("Shiori");
-            if let Some(message) = &self.startup_error {
-                ui.heading("Initialization failed");
-                ui.colored_label(egui::Color32::from_rgb(190, 45, 45), message.as_str());
-                return;
-            }
-            if self.state.requires_setup() {
-                draw_setup(ui, &self.state, &mut actions);
-            } else {
-                draw_main(ui, &self.state, &mut actions);
-            }
+        egui::TopBottomPanel::top("shiori_top_bar").show(context, |ui| {
+            ui.add_space(4.0);
+            draw_top_bar(ui, &self.state, started, &mut actions);
+            ui.add_space(2.0);
         });
+        egui::TopBottomPanel::bottom("shiori_status_bar").show(context, |ui| {
+            draw_status_bar(
+                ui,
+                &self.state,
+                started,
+                started && !self.state.requires_setup(),
+            );
+        });
+        egui::CentralPanel::default().show(context, |ui| {
+            ui.add_enabled_ui(
+                self.state.pending_scan.is_none() && !self.state.admin_relaunch_pending,
+                |ui| {
+                    if let Some(message) = &self.startup_error {
+                        ui.heading("Initialization failed");
+                        ui.colored_label(ERROR_COLOR, message.as_str());
+                        return;
+                    }
+                    if self.state.requires_setup() {
+                        draw_setup(ui, &self.state, &mut actions);
+                    } else {
+                        draw_main(ui, &self.state, &mut actions);
+                    }
+                },
+            );
+        });
+        draw_scan_confirmation(context, &self.state, &mut actions);
+        draw_missing_file_notice(context, &self.state, &mut actions);
 
         let has_actions = !actions.is_empty();
         for action in actions {
             self.dispatch(action);
         }
-        if has_actions || self.state.is_busy() {
+        if self.state.close_after_relaunch && !self.close_requested {
+            self.close_requested = true;
+            context.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.state.custom_picker_pending {
+            context.request_repaint_after(Duration::from_millis(50));
+        } else if has_actions || self.state.is_busy() {
             context.request_repaint();
         }
     }
@@ -1511,10 +2334,14 @@ mod tests {
 
     use crate::index::QueryPage;
     use crate::repair::{RepairAction, RepairOutcome, RepairRequest};
-    use crate::scanner::{Category, Entry, Mode, ScanEvent, ScanResult, ScanScope};
+    use crate::scan_target::ScanTarget;
+    use crate::scanner::{Category, Entry, Mode, ScanEvent, ScanRequest, ScanResult, ScanScope};
+
+    use crate::folder_tree::build_folder_tree;
 
     use super::{
-        ActiveJob, ApplicationAction, ApplicationEffect, ApplicationState, ScanKind, PAGE_SIZE,
+        compact_folder_chain, AdminStatus, ApplicationAction, ApplicationEffect, ApplicationState,
+        ResultsView, ScanKind, PAGE_SIZE,
     };
 
     fn drives() -> Vec<PathBuf> {
@@ -1542,8 +2369,19 @@ mod tests {
 
     fn initialized_state(mode: Mode) -> ApplicationState {
         let mut state = ApplicationState::new(true, drives(), drives(), [true, false]);
+        state.admin_status = AdminStatus::Elevated;
         state.reduce(ApplicationAction::SwitchMode(mode));
         state
+    }
+
+    fn activate_queued_scan(state: &mut ApplicationState) {
+        let Some(ApplicationEffect::StartScan { request, kind }) = state.effects.first().cloned()
+        else {
+            panic!("the reducer did not queue a scan");
+        };
+        state.effects.clear();
+        state.scan_start_pending = false;
+        state.begin_scan(request, kind);
     }
 
     #[test]
@@ -1578,7 +2416,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_confirmation_starts_only_the_active_mode() {
+    fn setup_confirmation_persists_consent_before_opening_the_scan_prompt() {
         let mut state = ApplicationState::new(false, Vec::new(), drives(), [false, false]);
         state.reduce(ApplicationAction::SetSetupConsent(true));
         state.reduce(ApplicationAction::ToggleDriveSelection(
@@ -1591,24 +2429,182 @@ mod tests {
 
         assert!(state.consent_given);
         assert_eq!(state.active_mode, Mode::Docs);
-        let Some(ApplicationEffect::StartScan(request)) = state.effects.first() else {
-            panic!("setup persistence did not request a scan");
-        };
+        assert_eq!(state.pending_scan_kind, Some(ScanKind::Full));
+        let request = state.pending_scan.as_ref().unwrap();
         assert_eq!(request.mode, Mode::Docs);
         assert_eq!(
             request.scopes,
-            vec![ScanScope::Recursive(drives()[0].clone())]
+            drives()
+                .into_iter()
+                .map(ScanScope::Recursive)
+                .collect::<Vec<_>>()
         );
-        assert_eq!(
-            state.active_job,
-            Some(ActiveJob::Scan {
-                mode: Mode::Docs,
-                kind: ScanKind::Full,
-                count: 0,
-                current_directory: None,
-                cancel_requested: false,
-            })
-        );
+        assert!(state.effects.is_empty());
+        assert!(!state.is_busy());
+
+        state.reduce(ApplicationAction::ConfirmStandardScan);
+        assert!(matches!(
+            state.effects.as_slice(),
+            [ApplicationEffect::StartScan { request, .. }] if request.mode == Mode::Docs
+        ));
+        assert_eq!(state.active_job, None);
+        assert!(state.scan_start_pending);
+    }
+
+    #[test]
+    fn standard_scan_and_rescan_wait_for_confirmation_for_both_modes() {
+        for (mode, scanned) in [(Mode::Media, false), (Mode::Docs, true)] {
+            let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
+            state.active_mode = mode;
+            state.mode_scan_state[super::mode_index(mode)] = scanned;
+            state.admin_status = AdminStatus::Standard;
+            state.reduce(ApplicationAction::RequestFullRescan);
+
+            assert!(state.effects.is_empty());
+            assert!(!state.is_busy());
+            assert_eq!(state.pending_scan.as_ref().unwrap().mode, mode);
+            assert_eq!(state.pending_scan_kind, Some(ScanKind::Full));
+
+            let expected = state.pending_scan.clone().unwrap();
+            state.reduce(ApplicationAction::ConfirmStandardScan);
+            assert!(matches!(
+                state.effects.as_slice(),
+                [ApplicationEffect::StartScan { request, kind: ScanKind::Full }]
+                    if request == &expected
+            ));
+            assert!(state.scan_start_pending);
+            assert!(state.pending_scan.is_none());
+        }
+    }
+
+    #[test]
+    fn elevated_scan_starts_without_a_confirmation_prompt_for_each_mode() {
+        for mode in [Mode::Media, Mode::Docs] {
+            let mut state = initialized_state(mode);
+            let expected = ScanRequest {
+                mode,
+                scopes: drives().into_iter().map(ScanScope::Recursive).collect(),
+            };
+
+            state.reduce(ApplicationAction::RequestFullRescan);
+
+            assert!(state.pending_scan.is_none());
+            assert!(matches!(
+                state.effects.as_slice(),
+                [ApplicationEffect::StartScan { request, kind: ScanKind::Full }]
+                    if request == &expected
+            ));
+            assert!(state.scan_start_pending);
+        }
+    }
+
+    #[test]
+    fn cancelling_scan_confirmation_drops_the_frozen_request_without_starting() {
+        let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
+        state.admin_status = AdminStatus::Standard;
+        state.reduce(ApplicationAction::RequestFullRescan);
+        assert!(state.pending_scan.is_some());
+
+        state.reduce(ApplicationAction::CancelScanPrompt);
+
+        assert!(state.pending_scan.is_none());
+        assert!(state.pending_scan_kind.is_none());
+        assert!(state.effects.is_empty());
+        assert!(!state.is_busy());
+    }
+
+    #[test]
+    fn unknown_privilege_status_refuses_to_start_a_scan() {
+        let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
+        state.admin_status = AdminStatus::Unknown("injected".to_owned());
+
+        state.reduce(ApplicationAction::RequestFullRescan);
+
+        assert!(state.pending_scan.is_none());
+        assert!(state.effects.is_empty());
+        assert!(!state.is_busy());
+        assert!(state.status_is_error);
+        assert!(state.status_message.contains("injected"));
+    }
+
+    #[test]
+    fn custom_target_filters_and_pagination_change_only_when_scan_is_confirmed() {
+        let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
+        state.admin_status = AdminStatus::Standard;
+        state.scan_target = ScanTarget::Custom(PathBuf::from(r"C:\Photos"));
+        state.drive_filter = Some(drives()[1].clone());
+        state.parent_filter = Some(PathBuf::from(r"D:\Old"));
+        state.page_index = 4;
+        let expected = ScanRequest {
+            mode: Mode::Media,
+            scopes: vec![ScanScope::Recursive(PathBuf::from(r"C:\Photos"))],
+        };
+
+        state.reduce(ApplicationAction::RequestFullRescan);
+        assert_eq!(state.pending_scan, Some(expected.clone()));
+        assert_eq!(state.drive_filter, Some(drives()[1].clone()));
+        assert_eq!(state.parent_filter, Some(PathBuf::from(r"D:\Old")));
+        assert_eq!(state.page_index, 4);
+
+        state.reduce(ApplicationAction::ConfirmStandardScan);
+        assert_eq!(state.drive_filter, Some(drives()[0].clone()));
+        assert_eq!(state.parent_filter, Some(PathBuf::from(r"C:\Photos")));
+        assert_eq!(state.page_index, 0);
+        assert!(state.query_dirty);
+        assert!(matches!(
+            state.effects.as_slice(),
+            [ApplicationEffect::StartScan { request, .. }] if request == &expected
+        ));
+    }
+
+    #[test]
+    fn all_drive_scan_keeps_the_existing_result_filters() {
+        let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
+        state.admin_status = AdminStatus::Standard;
+        state.drive_filter = Some(drives()[0].clone());
+        state.parent_filter = Some(PathBuf::from(r"C:\Photos"));
+        state.page_index = 3;
+        state.query_dirty = false;
+
+        state.reduce(ApplicationAction::RequestFullRescan);
+        state.reduce(ApplicationAction::ConfirmStandardScan);
+
+        assert_eq!(state.drive_filter, Some(drives()[0].clone()));
+        assert_eq!(state.parent_filter, Some(PathBuf::from(r"C:\Photos")));
+        assert_eq!(state.page_index, 3);
+        assert!(!state.query_dirty);
+    }
+
+    #[test]
+    fn selected_folder_rescan_uses_the_same_standard_scan_confirmation() {
+        let mut state = ApplicationState::new(true, drives(), drives(), [true, false]);
+        state.admin_status = AdminStatus::Standard;
+        let selected = entry(r"C:\Photos\Trip\photo.jpg", Mode::Media, Category::Image);
+        state.reduce(ApplicationAction::PageLoaded(QueryPage {
+            entries: vec![selected.clone()],
+            total: 1,
+        }));
+        state.reduce(ApplicationAction::SelectResult(selected.full_path));
+
+        state.reduce(ApplicationAction::RequestFolderRescan);
+
+        let request = ScanRequest {
+            mode: Mode::Media,
+            scopes: vec![ScanScope::Recursive(PathBuf::from(r"C:\Photos\Trip"))],
+        };
+        assert_eq!(state.pending_scan, Some(request.clone()));
+        assert_eq!(state.pending_scan_kind, Some(ScanKind::SelectedFolder));
+        assert!(state.effects.is_empty());
+
+        state.reduce(ApplicationAction::ConfirmStandardScan);
+
+        assert!(matches!(
+            state.effects.as_slice(),
+            [ApplicationEffect::StartScan {
+                request: started,
+                kind: ScanKind::SelectedFolder
+            }] if started == &request
+        ));
     }
 
     #[test]
@@ -1682,6 +2678,7 @@ mod tests {
             total: 1,
         }));
         state.reduce(ApplicationAction::RequestFullRescan);
+        activate_queued_scan(&mut state);
         let original_page = state.results.clone();
         state.reduce(ApplicationAction::SetSearch("photo".to_owned()));
 
@@ -1706,6 +2703,7 @@ mod tests {
             total: 1,
         }));
         state.reduce(ApplicationAction::RequestFullRescan);
+        activate_queued_scan(&mut state);
         state.reduce(ApplicationAction::RequestCancellation);
         assert!(matches!(
             state.effects.as_slice(),
@@ -1717,6 +2715,7 @@ mod tests {
         assert_eq!(state.results, vec![result.clone()]);
 
         state.reduce(ApplicationAction::RequestFullRescan);
+        activate_queued_scan(&mut state);
         state.reduce(ApplicationAction::ScanEvent(ScanEvent::Failed(
             "database unavailable".to_owned(),
         )));
@@ -1735,6 +2734,7 @@ mod tests {
             total: 1,
         }));
         state.reduce(ApplicationAction::RequestFullRescan);
+        activate_queued_scan(&mut state);
         state.reduce(ApplicationAction::ScanEvent(ScanEvent::Finished(
             ScanResult {
                 mode: Mode::Media,
@@ -1753,7 +2753,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_folder_rescan_is_recursive_while_full_rescan_uses_selected_drives() {
+    fn selected_folder_rescan_is_recursive_while_full_rescan_uses_available_drives() {
         let mut state = initialized_state(Mode::Media);
         let selected = entry(r"C:\Photos\Trip\photo.jpg", Mode::Media, Category::Image);
         state.reduce(ApplicationAction::PageLoaded(QueryPage {
@@ -1765,13 +2765,18 @@ mod tests {
         )));
         state.reduce(ApplicationAction::RequestFolderRescan);
 
-        let Some(ApplicationEffect::StartScan(folder_request)) = state.effects.first() else {
+        let Some(ApplicationEffect::StartScan {
+            request: folder_request,
+            ..
+        }) = state.effects.first()
+        else {
             panic!("selected-folder rescan did not request a scan");
         };
         assert_eq!(
             folder_request.scopes,
             vec![ScanScope::Recursive(PathBuf::from(r"C:\Photos\Trip"))]
         );
+        activate_queued_scan(&mut state);
 
         state.reduce(ApplicationAction::ScanEvent(ScanEvent::Finished(
             ScanResult {
@@ -1783,7 +2788,11 @@ mod tests {
             },
         )));
         state.reduce(ApplicationAction::RequestFullRescan);
-        let Some(ApplicationEffect::StartScan(full_request)) = state.effects.first() else {
+        let Some(ApplicationEffect::StartScan {
+            request: full_request,
+            ..
+        }) = state.effects.first()
+        else {
             panic!("full rescan did not request a scan");
         };
         assert_eq!(
@@ -1814,7 +2823,7 @@ mod tests {
         assert!(state.effects.is_empty());
         state.reduce(ApplicationAction::OpenSelectedFile);
         assert!(state.effects.is_empty());
-        assert!(state.is_busy());
+        assert!(state.scan_controls_disabled());
     }
 
     #[test]
@@ -1841,11 +2850,69 @@ mod tests {
         state.reduce(ApplicationAction::RepairOutcome(
             RepairOutcome::ParentRefreshed {
                 parent: selected.parent_folder,
+                missing_file: selected.full_path,
+                missing_file_removed: true,
                 report: Default::default(),
             },
         ));
         assert!(state.query_dirty);
         assert!(!state.is_busy());
+    }
+
+    #[test]
+    fn missing_file_notice_is_dismissible_and_refreshes_after_commit() {
+        let mut state = initialized_state(Mode::Media);
+        let missing_file = PathBuf::from(r"C:\Photos\missing.jpg");
+        state.query_dirty = false;
+        state.start_repair(RepairRequest::open_file(Mode::Media, missing_file.clone()));
+
+        state.reduce(ApplicationAction::RepairOutcome(
+            RepairOutcome::ParentRefreshed {
+                parent: missing_file.parent().unwrap().to_path_buf(),
+                missing_file: missing_file.clone(),
+                missing_file_removed: true,
+                report: Default::default(),
+            },
+        ));
+
+        let notice = state.missing_file_notice.as_ref().unwrap();
+        assert!(notice.contains(&missing_file.display().to_string()));
+        assert!(state.query_dirty);
+        assert!(!state.is_busy());
+
+        state.reduce(ApplicationAction::DismissMissingFileNotice);
+        assert!(state.missing_file_notice.is_none());
+    }
+
+    #[test]
+    fn failed_or_cancelled_repairs_do_not_claim_a_confirmed_missing_file() {
+        let missing_file = PathBuf::from(r"C:\Photos\missing.jpg");
+        let outcomes = [
+            RepairOutcome::Failed {
+                action: RepairAction::OpenFile,
+                path: missing_file.clone(),
+                message: "The parent could not be verified.".to_owned(),
+            },
+            RepairOutcome::Cancelled {
+                action: RepairAction::OpenFile,
+                path: missing_file.clone(),
+            },
+        ];
+
+        for outcome in outcomes {
+            let mut state = initialized_state(Mode::Media);
+            state.query_dirty = false;
+            state.start_repair(RepairRequest::open_file(Mode::Media, missing_file.clone()));
+            state.reduce(ApplicationAction::RepairOutcome(outcome));
+
+            assert!(state.missing_file_notice.is_none());
+            assert!(!state
+                .status_message
+                .to_ascii_lowercase()
+                .contains("deleted"));
+            assert!(!state.query_dirty);
+            assert!(!state.is_busy());
+        }
     }
 
     #[test]
@@ -1867,5 +2934,272 @@ mod tests {
                 path: selected.full_path,
             })]
         );
+    }
+
+    #[test]
+    fn custom_picker_persists_folder_and_aligns_filters_after_success() {
+        let mut state = initialized_state(Mode::Media);
+        state.drive_filter = Some(drives()[1].clone());
+        state.parent_filter = Some(PathBuf::from(r"D:\Old"));
+        state.page_index = 3;
+        state.query_dirty = false;
+        let folder = PathBuf::from(r"C:\Photos\Summer");
+        let target = ScanTarget::Custom(folder.clone());
+
+        state.reduce(ApplicationAction::RequestCustomPicker);
+        assert_eq!(state.effects, vec![ApplicationEffect::PickCustomFolder]);
+
+        state.reduce(ApplicationAction::CustomPicked(folder.clone()));
+        assert_eq!(state.scan_target, ScanTarget::All);
+        assert_eq!(
+            state.effects,
+            vec![ApplicationEffect::PersistScanTarget(target.clone())]
+        );
+
+        state.reduce(ApplicationAction::ScanTargetPersisted(target));
+
+        assert_eq!(state.scan_target, ScanTarget::Custom(folder.clone()));
+        assert_eq!(state.drive_filter, Some(drives()[0].clone()));
+        assert_eq!(state.parent_filter, Some(folder));
+        assert_eq!(state.page_index, 0);
+        assert!(state.query_dirty);
+    }
+
+    #[test]
+    fn custom_picker_drive_root_sets_no_parent_filter() {
+        let mut state = initialized_state(Mode::Media);
+        let root = drives()[1].clone();
+        let target = ScanTarget::Custom(root.clone());
+
+        state.reduce(ApplicationAction::RequestCustomPicker);
+        state.reduce(ApplicationAction::CustomPicked(root.clone()));
+        state.reduce(ApplicationAction::ScanTargetPersisted(target));
+
+        assert_eq!(state.scan_target, ScanTarget::Custom(root.clone()));
+        assert_eq!(state.drive_filter, Some(root));
+        assert_eq!(state.parent_filter, None);
+        assert_eq!(state.page_index, 0);
+        assert!(state.query_dirty);
+    }
+
+    #[test]
+    fn cancelling_custom_picker_leaves_target_filters_page_and_status_unchanged() {
+        let mut state = initialized_state(Mode::Media);
+        state.scan_target = ScanTarget::Custom(PathBuf::from(r"C:\Photos"));
+        state.drive_filter = Some(drives()[0].clone());
+        state.parent_filter = Some(PathBuf::from(r"C:\Photos"));
+        state.page_index = 2;
+        state.query_dirty = false;
+        state.status_message = "Keep this status".to_owned();
+
+        state.reduce(ApplicationAction::RequestCustomPicker);
+        state.reduce(ApplicationAction::CustomPickerCancelled);
+
+        assert_eq!(
+            state.scan_target,
+            ScanTarget::Custom(PathBuf::from(r"C:\Photos"))
+        );
+        assert_eq!(state.drive_filter, Some(drives()[0].clone()));
+        assert_eq!(state.parent_filter, Some(PathBuf::from(r"C:\Photos")));
+        assert_eq!(state.page_index, 2);
+        assert!(!state.query_dirty);
+        assert_eq!(state.status_message, "Keep this status");
+        assert!(!state.status_is_error);
+    }
+
+    #[test]
+    fn custom_picker_failure_is_visible_without_changing_the_confirmed_target() {
+        let mut state = initialized_state(Mode::Media);
+        let target = ScanTarget::Custom(PathBuf::from(r"C:\Photos"));
+        state.scan_target = target.clone();
+        state.drive_filter = Some(drives()[0].clone());
+        state.parent_filter = Some(PathBuf::from(r"C:\Photos"));
+
+        state.reduce(ApplicationAction::RequestCustomPicker);
+        state.reduce(ApplicationAction::CustomPickerFailed("injected".to_owned()));
+
+        assert_eq!(state.scan_target, target);
+        assert_eq!(state.drive_filter, Some(drives()[0].clone()));
+        assert_eq!(state.parent_filter, Some(PathBuf::from(r"C:\Photos")));
+        assert!(state.status_is_error);
+        assert!(state.status_message.contains("injected"));
+    }
+
+    #[test]
+    fn target_persistence_failure_keeps_the_previous_target_and_filters() {
+        let mut state = initialized_state(Mode::Media);
+        state.drive_filter = Some(drives()[1].clone());
+        state.parent_filter = Some(PathBuf::from(r"D:\Old"));
+        state.page_index = 3;
+        let folder = PathBuf::from(r"C:\Photos\Summer");
+
+        state.reduce(ApplicationAction::RequestCustomPicker);
+        state.reduce(ApplicationAction::CustomPicked(folder.clone()));
+        state.reduce(ApplicationAction::ScanTargetPersistenceFailed(
+            "injected".to_owned(),
+        ));
+
+        assert_eq!(state.scan_target, ScanTarget::All);
+        assert_eq!(state.drive_filter, Some(drives()[1].clone()));
+        assert_eq!(state.parent_filter, Some(PathBuf::from(r"D:\Old")));
+        assert_eq!(state.page_index, 3);
+        assert!(state.status_is_error);
+        assert!(state.status_message.contains("injected"));
+    }
+
+    fn state_with_selected_photo() -> (ApplicationState, Entry) {
+        let mut state = initialized_state(Mode::Media);
+        let selected = entry(r"C:\Photos\Trip\photo.jpg", Mode::Media, Category::Image);
+        state.reduce(ApplicationAction::PageLoaded(QueryPage {
+            entries: vec![selected.clone()],
+            total: PAGE_SIZE as u64 * 2,
+        }));
+        state.reduce(ApplicationAction::SelectResult(selected.full_path.clone()));
+        (state, selected)
+    }
+
+    #[test]
+    fn selecting_a_new_tree_folder_filters_expands_and_resets_the_page() {
+        let (mut state, _) = state_with_selected_photo();
+        state.reduce(ApplicationAction::NextPage);
+        state.query_dirty = false;
+        let folder = PathBuf::from(r"C:\Photos");
+
+        state.reduce(ApplicationAction::SelectTreeFolder(folder.clone()));
+
+        assert_eq!(state.parent_filter, Some(folder.clone()));
+        assert!(state.folder_is_expanded(&folder));
+        assert_eq!(state.page_index, 0);
+        assert!(state.selection.is_none());
+        assert!(state.query_dirty);
+        assert!(state.effects.is_empty());
+    }
+
+    #[test]
+    fn selecting_the_active_tree_folder_only_toggles_its_expansion() {
+        let mut state = initialized_state(Mode::Media);
+        let folder = PathBuf::from(r"C:\Photos");
+        state.reduce(ApplicationAction::SelectTreeFolder(folder.clone()));
+        state.query_dirty = false;
+
+        state.reduce(ApplicationAction::SelectTreeFolder(folder.clone()));
+        assert!(!state.folder_is_expanded(&folder));
+        assert_eq!(state.parent_filter, Some(folder.clone()));
+        assert!(!state.query_dirty);
+
+        state.reduce(ApplicationAction::SelectTreeFolder(folder.clone()));
+        assert!(state.folder_is_expanded(&folder));
+        assert!(!state.query_dirty);
+    }
+
+    #[test]
+    fn tree_arrows_and_view_switches_do_not_change_the_query() {
+        let (mut state, selected) = state_with_selected_photo();
+        state.reduce(ApplicationAction::NextPage);
+        state.reduce(ApplicationAction::SelectResult(selected.full_path.clone()));
+        state.query_dirty = false;
+        let folder = PathBuf::from(r"C:\Photos\Trip");
+
+        state.reduce(ApplicationAction::ToggleTreeFolder(folder.clone()));
+        assert!(state.folder_is_expanded(&folder));
+        state.reduce(ApplicationAction::ToggleTreeFolder(folder.clone()));
+        assert!(!state.folder_is_expanded(&folder));
+        state.reduce(ApplicationAction::SetResultsView(ResultsView::FlatList));
+        assert_eq!(state.results_view, ResultsView::FlatList);
+
+        assert!(state.parent_filter.is_none());
+        assert_eq!(state.page_index, 1);
+        assert!(!state.query_dirty);
+        assert_eq!(state.selection, Some(selected));
+        assert!(state.effects.is_empty());
+    }
+
+    #[test]
+    fn open_with_and_filter_folder_actions_start_repair_requests() {
+        let (mut state, selected) = state_with_selected_photo();
+        state.reduce(ApplicationAction::OpenSelectedWith);
+        assert_eq!(
+            state.effects,
+            vec![ApplicationEffect::StartRepair(RepairRequest {
+                action: RepairAction::OpenWith,
+                mode: Mode::Media,
+                path: selected.full_path,
+            })]
+        );
+
+        let mut state = initialized_state(Mode::Media);
+        state.reduce(ApplicationAction::OpenFilterFolder);
+        assert!(state.effects.is_empty());
+        assert!(state.status_is_error);
+
+        let folder = PathBuf::from(r"C:\Photos");
+        state.reduce(ApplicationAction::SetParentFilter(Some(folder.clone())));
+        state.reduce(ApplicationAction::OpenFilterFolder);
+        assert_eq!(
+            state.effects,
+            vec![ApplicationEffect::StartRepair(RepairRequest {
+                action: RepairAction::OpenFolder,
+                mode: Mode::Media,
+                path: folder,
+            })]
+        );
+    }
+
+    #[test]
+    fn administrator_choice_carries_the_frozen_scan_request() {
+        let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
+        state.admin_status = AdminStatus::Standard;
+        state.reduce(ApplicationAction::RequestFullRescan);
+        let request = state.pending_scan.clone().unwrap();
+
+        state.reduce(ApplicationAction::ConfirmAdminScan);
+
+        assert_eq!(
+            state.effects,
+            vec![ApplicationEffect::RelaunchAdmin(request)]
+        );
+        assert!(state.admin_relaunch_pending);
+        assert!(state.pending_scan.is_none());
+    }
+
+    #[test]
+    fn admin_relaunch_outcomes_close_only_after_the_elevated_process_starts() {
+        let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
+        state.admin_status = AdminStatus::Standard;
+        state.reduce(ApplicationAction::RequestFullRescan);
+        state.reduce(ApplicationAction::ConfirmAdminScan);
+        state.reduce(ApplicationAction::AdminRelaunchCancelled);
+        assert!(!state.close_after_relaunch);
+        assert!(!state.status_is_error);
+        assert!(!state.admin_relaunch_pending);
+
+        state.reduce(ApplicationAction::RequestFullRescan);
+        state.reduce(ApplicationAction::ConfirmAdminScan);
+        state.reduce(ApplicationAction::AdminRelaunchFailed("denied".to_owned()));
+        assert!(!state.close_after_relaunch);
+        assert!(state.status_is_error);
+        assert!(state.status_message.contains("denied"));
+
+        state.reduce(ApplicationAction::RequestFullRescan);
+        state.reduce(ApplicationAction::ConfirmAdminScan);
+        state.reduce(ApplicationAction::AdminRelaunchSucceeded);
+        assert!(state.close_after_relaunch);
+        assert!(!state.admin_relaunch_pending);
+    }
+
+    #[test]
+    fn compact_folder_chain_merges_single_child_folders_without_files() {
+        let photo = entry(
+            r"C:\Photos\2024\Trip\photo.jpg",
+            Mode::Media,
+            Category::Image,
+        );
+        let roots = build_folder_tree(&[photo]);
+        let (label, deepest) = compact_folder_chain(&roots[0]);
+
+        assert_eq!(deepest.path, PathBuf::from(r"C:\Photos\2024\Trip"));
+        assert_eq!(deepest.files.len(), 1);
+        assert!(label.ends_with("Trip"));
+        assert!(label.contains("Photos"));
     }
 }

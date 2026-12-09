@@ -50,15 +50,30 @@ Extension matching is case-insensitive.
 
 ## First launch and scans
 
-Before the first scan, Shiori asks for local-only indexing consent and lets you
-select drive roots. Consent and drive selection are saved only after you
-confirm the setup. Scans are explicit and apply to the active mode only:
+Before the first scan, Shiori asks for local-only indexing consent and confirms
+the first-run drive selection. These choices are saved only after you confirm.
+The scan target controls the actual scan scope: **All** means every currently
+available drive root, and **Custom…** lets you choose one drive root or folder.
+The selected target is saved for later scans.
 
-- **Full rescan** scans the selected drives for the current mode.
-- **Rescan Selected Folder** scans the selected folder and its descendants for
-  the current mode.
-- Switching between Media and Docs does not start a scan. An unscanned mode
-  shows an empty state and requires an explicit scan action.
+Scans are explicit and apply to the active mode only. **Scan** is shown before
+that mode has been scanned; afterward the action is **Rescan**. A scan recursively
+scans its target and merges results into the shared index. A custom scan updates
+only verified locations inside its target and mode; entries outside the target
+and entries in inaccessible, skipped, disconnected, or otherwise unverified
+locations are preserved. **Rescan selected folder** recursively scans the
+selected result's folder. Switching between Media and Docs does not start a
+scan.
+
+When running without Administrator rights, Scan or Rescan opens a confirmation
+with **Full Scan (Administrator)**, **Standard Scan**, and **Cancel**. The
+standard option scans with current permissions. The Administrator option asks
+Windows UAC to start the same application with the exact requested mode and
+target; the elevated process continues only for the same Windows user and
+requires the saved indexing consent. If UAC is cancelled, the current window
+stays open and no scan starts. If UAC uses a different administrator account,
+Shiori will not access the original user's index or continue the scan. Already
+elevated instances start an explicitly requested scan without this prompt.
 
 Scans run in the background. The interface shows progress and the current
 directory, and offers cancellation. Results are staged until a scan completes;
@@ -84,9 +99,9 @@ Directory links and reparse points are not followed.
 ## Search, open, and repair
 
 Search matches file name, extension, or path. Results can be filtered by
-category, drive, parent folder, and modified month/year. Select a result to open
-the file or its containing folder with the OS default application; double-click
-also opens a file.
+category, drive, parent folder (including its subfolders), and modified
+month/year. Select a result to open the file with its default application or a
+chosen app, or to open its containing folder; double-click also opens a file.
 
 If an indexed file is missing, Shiori checks its parent before opening:
 
@@ -123,3 +138,70 @@ Run a single test by name:
 ```powershell
 cargo test classify_extension
 ```
+
+## Using Shiori
+
+The window has a compact top bar (Media/Docs mode switch), wrapped filter and
+scan controls, a scrollable results area, and a status bar showing the current
+message, worker state, result count/page, and privilege level. Long target
+paths are shortened in the control and shown in full on hover; narrow windows
+wrap the controls instead of hiding their actions.
+
+Available actions include:
+
+- Choose **All** or a **Custom…** scan target, then **Scan** or **Rescan**
+- Cancel an active scan
+- Recursive rescan of a selected folder
+- Search and category, drive, parent-folder, and modified-month filters
+- Open a file with the OS default application
+- Open a file with a chosen app ("Open with…")
+- Open the file's containing folder with the file selected in Explorer
+- Open the active folder filter in Explorer
+
+### Browsing results
+
+Results can be shown as a **Folder Tree** or a **Flat List**. The tree is built
+only from the current filtered result page, so it stays fast and does not list
+every folder on disk.
+
+- Click a folder's arrow to expand or collapse it without changing filters.
+- Click a folder's name to filter results to that folder and its subfolders;
+  clicking the already-active folder name expands or collapses it.
+- Folders that contain only a single subfolder and no files on the page are
+  shown as one combined row.
+- The parent-folder filter is recursive: it includes all subfolders.
+- Sizes are shown in readable units (B, KB, MB, GB) and modification times as
+  local `YYYY-MM-DD HH:MM`; hover a size for the exact byte count.
+- Double-click a file to open it, or right-click it for Open, Open with…, and
+  Open containing folder.
+
+### Opening files
+
+**Open** first launches the OS default application. If Windows reports that no
+application is associated with the file type, Shiori shows the Windows
+"Open with" chooser instead. **Open with…** always shows the chooser. Missing
+files trigger the repair behavior described above, and launch failures are
+reported in the status bar.
+
+### Administrator mode
+
+Shiori detects whether it runs with Administrator rights and shows that status
+in the status area. Elevation is offered only as part of an explicit scan
+request. The one-time handoff carries the requested mode and native scan
+targets, and the elevated instance validates the original user's SID and
+consent before continuing. A different administrator account cannot continue
+the original user's scan. Administrator access may let a scan read locations
+that standard users cannot; inaccessible or unverified locations are still
+preserved and reported.
+
+### Missing-file notice
+
+When opening a stale indexed file confirms that it is missing, Shiori repairs
+the index and shows a dismissible notice that the file was deleted or does not
+exist. If its parent is accessible, repair refreshes only that folder's direct
+entries for the active mode. If the parent is confirmed missing and its drive
+is verified, Shiori removes the missing subtree from the index in both modes.
+It never deletes the original file or folder. If the location cannot be
+verified, or repair fails or is cancelled, Shiori preserves the index entries
+and reports the problem instead of claiming the file was removed.
+
