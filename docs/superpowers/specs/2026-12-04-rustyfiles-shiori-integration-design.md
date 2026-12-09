@@ -14,6 +14,11 @@ status and scan-time elevation. Indexing remains explicit and local; the only
 automatic scan is the continuation of an explicitly requested elevated scan.
 This design adds no directory watchers.
 
+The scan-control and progress requirements in
+[`2026-12-09-scan-flow-ux-design.md`](./2026-12-09-scan-flow-ux-design.md)
+supersede the scan-control and progress interaction details below where they
+differ.
+
 ## Integration approach
 
 Three approaches were considered:
@@ -86,8 +91,9 @@ Use the existing egui application:
   administrator status in the status area, not as a standalone relaunch
   button.
 - Group search, category, drive, parent-folder, modified-month, and scan
-  controls together in a compact single row at normal widths, using egui's
-  `horizontal_wrapped` so they wrap at narrow widths.
+  controls together using egui's `horizontal_wrapped` so they wrap at narrow
+  widths. The Scan dropdown directly starts an All scan or opens the custom
+  folder picker; **Rescan** directly starts a scan of the current target.
 - Give the main area a Folder Tree / Flat List presentation toggle and
   spacious results with readable columns, including human-readable size and
   modified date/time.
@@ -124,30 +130,27 @@ crate; if a chooser cannot be started, report that failure.
 
 ## Drive and folder scan selection
 
-Separate target choices **All** and **Custom…** from the **Scan** or **Rescan**
-action, and offer **Cancel** while a scan is active. All targets the available
-drive roots. Custom opens a native Windows folder picker (`pick_folder`) to
-choose one drive root or folder as the scan target. Show the chosen target,
-preserve its native path, and persist confirmed selection for subsequent
-scans. On selection, align the drive and recursive folder filters with the
-target; for a drive root, select its drive and clear the folder filter.
-Cancelling the picker leaves the previous selection and all other state
-unchanged and is not an error; report an actual picker failure.
+Provide a **Scan** dropdown with **All available drives** and **Choose a
+folder/drive…**. Selecting All snapshots available drive roots and immediately
+requests a scan of those roots in the active mode. Choosing a custom target
+opens the native Windows folder picker (`pick_folder`). A successful selection
+is validated and persisted, aligns the drive and recursive folder filters,
+resets pagination, and immediately requests the custom scan; no separate
+Scan/Rescan click follows. Picker cancellation leaves the previous target,
+filters, pagination, and status unchanged and is not an error. Report picker,
+validation, and persistence failures and do not start a scan on failure.
 
-An explicitly started custom scan recursively scans only the chosen target
-for the active mode. At scan start, set the active drive filter to the target's
-drive and, for a folder, the recursive parent-folder filter to that folder;
-for a drive root, clear the parent-folder filter. Reset pagination to page
-one. Previously indexed matching results may be shown while the scan runs;
-refresh them after a successful commit.
+Provide **Rescan** as a direct action that re-scans the current target for the
+active mode. Keep **Rescan selected folder** beside the selected-result
+actions; it recursively scans that result's folder. If the user cancels the
+scan confirmation or UAC after selecting a custom target, keep that confirmed
+target and its aligned filters.
 
-Merge the custom scan into the shared SQLite index. Reconcile confirmed
-deletions only within verified portions of the chosen target and active mode;
-retain entries outside that target and preserve inaccessible, skipped, or
-otherwise unverified entries. Cancellation discards staged scan changes, and
-scan or database failures are reported. Existing consent and explicit-scan
-requirements still apply. This custom target selection supersedes the
-drive-roots-only full-scan selection in the original file-indexer design.
+Custom scans merge into the shared SQLite index. Reconcile confirmed
+deletions only within verified portions of the selected target and active
+mode; preserve out-of-scope and inaccessible, skipped, disconnected, or
+otherwise unverified entries. Previously indexed matching results may be
+shown while scanning; refresh after a successful commit.
 
 ## Scan-time administrator handling
 
@@ -178,6 +181,15 @@ target, or database on handoff failure. An ordinary application launch never
 starts a scan automatically. Use Shiori's existing `windows-sys` dependency
 with only the required feature additions; do not import RustyFiles' Windows
 crate.
+
+Every active scan shows a centered progress popup, including standard,
+already-elevated, and handoff-resumed scans. Show mode, target/scope, status,
+scanned count, current path when available, an animated indeterminate progress
+bar, and **Cancel**. Since the scanner has no total, do not imply a percentage.
+The popup close control and **Cancel** both request worker cancellation. Keep
+the popup visible in a cancelling state until a terminal worker event, then
+close it automatically. Preserve terminal status in the status area; cancelled
+staged results are never committed.
 
 ## Missing-file notice and cleanup
 
@@ -218,21 +230,29 @@ Add targeted coverage for:
   launch errors, and chooser cancellation.
 - Scan and rescan confirmation choices, elevated immediate start, exact
   mode/target handoff and consent checks, different-account rejection, UAC
-  cancellation, and launch failures.
+  cancellation, and launch failures. Verify direct All/Rescan actions and
+  immediate custom-picker continuation through the same confirmation flow.
 - Custom root and folder selection, picker cancellation and failure, immediate
-  target filtering and pagination reset, and preservation of other indexed
-  scopes while confirmed deletions in the verified target are reconciled.
+  scan continuation after persistence, target filtering and pagination reset,
+  and preservation of other indexed scopes while confirmed deletions in the
+  verified target are reconciled.
+- Progress popup visibility for standard, elevated, and handoff-resumed scans;
+  cancelling by button and close control; delayed popup closure until terminal
+  cancellation; terminal completion/failure closure; and no commit of
+  cancelled results.
 - Missing-file notice and committed cleanup, including accessible parents,
   verified missing parents, and preservation on unverified paths or failed
   repairs.
 - Responsive layout at narrow widths: wrapping controls, accessible collapsed
   columns, and scrolling without clipped or unreachable actions. Manually
-  exercise resizing and the native folder picker on Windows.
+  exercise resizing, confirmation-popup spacing, and the native folder picker
+  on Windows.
 
 Keep and run Shiori's existing scanner, index, classification, repair, and UI
 tests. Update `README.md` to document the new layout, recursive parent-folder
-filter behavior, scan target choices and picker, open actions, and
-the scan-time elevation and missing-file notices.
+filter behavior, Scan dropdown, custom-picker continuation, direct Rescan
+action, progress popup and cancellation behavior, open actions, scan-time
+elevation, and missing-file notices.
 
 ## Non-goals
 
