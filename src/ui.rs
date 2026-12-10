@@ -81,6 +81,7 @@ enum ActiveJob {
     Scan {
         mode: Mode,
         kind: ScanKind,
+        scopes: Vec<ScanScope>,
         count: u64,
         current_directory: Option<PathBuf>,
         cancel_requested: bool,
@@ -292,6 +293,16 @@ impl ApplicationState {
             || self.close_after_relaunch
     }
 
+    fn scan_cancel_controls_enabled(&self) -> bool {
+        matches!(
+            &self.active_job,
+            Some(ActiveJob::Scan {
+                cancel_requested: false,
+                ..
+            })
+        )
+    }
+
     fn mode_scanned(&self, mode: Mode) -> bool {
         self.mode_scan_state[mode_index(mode)]
     }
@@ -414,8 +425,14 @@ impl ApplicationState {
             self.set_status_error("The scan request mode does not match the active mode.");
             return;
         }
+        if let Some(target) = &filter_target {
+            self.align_scan_filters(target);
+            self.page_index = 0;
+            self.selection = None;
+            self.query_dirty = true;
+        }
         match self.admin_status.clone() {
-            AdminStatus::Elevated => self.queue_scan_start(request, kind, filter_target),
+            AdminStatus::Elevated => self.queue_scan_start(request, kind),
             AdminStatus::Standard => {
                 self.pending_scan = Some(request);
                 self.pending_scan_kind = Some(kind);
@@ -428,18 +445,7 @@ impl ApplicationState {
         }
     }
 
-    fn queue_scan_start(
-        &mut self,
-        request: ScanRequest,
-        kind: ScanKind,
-        filter_target: Option<ScanTarget>,
-    ) {
-        if let Some(target) = filter_target {
-            self.align_scan_filters(&target);
-            self.page_index = 0;
-            self.selection = None;
-            self.query_dirty = true;
-        }
+    fn queue_scan_start(&mut self, request: ScanRequest, kind: ScanKind) {
         self.scan_start_pending = true;
         self.effects
             .push(ApplicationEffect::StartScan { request, kind });
@@ -449,6 +455,7 @@ impl ApplicationState {
         self.active_job = Some(ActiveJob::Scan {
             mode: request.mode,
             kind,
+            scopes: request.scopes.clone(),
             count: 0,
             current_directory: None,
             cancel_requested: false,
@@ -563,6 +570,7 @@ impl ApplicationState {
                 }
                 self.pending_scan_target = None;
                 self.apply_scan_target(target);
+                self.request_full_scan(ScanKind::Full);
             }
             ApplicationAction::ScanTargetPersistenceFailed(message) => {
                 if self.pending_scan_target.take().is_none() {
@@ -704,8 +712,8 @@ impl ApplicationState {
                     self.set_status_error("The pending scan confirmation is incomplete.");
                     return;
                 };
-                let filter_target = self.pending_scan_filter_target.take();
-                self.queue_scan_start(request, kind, filter_target);
+                self.pending_scan_filter_target = None;
+                self.queue_scan_start(request, kind);
             }
             ApplicationAction::ConfirmAdminScan => {
                 let Some(request) = self.pending_scan.take() else {
@@ -877,7 +885,8 @@ impl ApplicationState {
                     ));
                     return;
                 }
-                if !result.verified_directories.is_empty() {
+                let verified = !result.verified_directories.is_empty();
+                if verified {
                     self.mode_scan_state[mode_index(expected_mode)] = true;
                 }
                 self.warning_overflow = result.warnings.len().saturating_sub(MAX_VISIBLE_WARNINGS);
@@ -886,7 +895,12 @@ impl ApplicationState {
                     .into_iter()
                     .take(MAX_VISIBLE_WARNINGS)
                     .collect();
-                if !self.warning_messages.is_empty() {
+                if !verified {
+                    self.set_status(format!(
+                        "The {} scan target could not be verified; existing index entries were preserved.",
+                        mode_label(expected_mode)
+                    ));
+                } else if !self.warning_messages.is_empty() {
                     self.set_status(format!(
                         "{} scan complete with {} warning(s); the index query is refreshing.",
                         mode_label(expected_mode),
@@ -1548,6 +1562,81 @@ fn draw_scan_confirmation(
     }
 }
 
+fn scan_popup_close_action(open: bool) -> Option<ApplicationAction> {
+    (!open).then_some(ApplicationAction::RequestCancellation)
+}
+
+fn draw_scan_progress_popup(
+    context: &egui::Context,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    let Some(ActiveJob::Scan {
+        mode,
+        scopes,
+        count,
+        current_directory,
+        cancel_requested,
+        ..
+    }) = &state.active_job
+    else {
+        return;
+    };
+
+    let target = scopes
+        .iter()
+        .map(|scope| match scope {
+            ScanScope::Recursive(path) | ScanScope::Direct(path) => path.display().to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cancel_enabled = state.scan_cancel_controls_enabled();
+    let mut open = true;
+    egui::Window::new("Scanning")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(context, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading(format!("Scanning {} mode", mode_label(*mode)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(cancel_enabled, egui::Button::new("X"))
+                        .clicked()
+                    {
+                        open = false;
+                    }
+                });
+            });
+            ui.label(format!("Target: {target}"));
+            // The scanner reports no total, so the bar pulses instead of showing a percentage.
+            let pulse = (ui.input(|input| input.time).sin() * 0.5 + 0.5) as f32;
+            ui.add(egui::ProgressBar::new(pulse).animate(true));
+            ui.label(format!("{count} entries/directories visited."));
+            ui.label(format!(
+                "Current directory: {}",
+                current_directory
+                    .as_deref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "starting".to_owned())
+            ));
+            if *cancel_requested {
+                ui.label("Cancelling; waiting for the scan to stop...");
+            }
+            if ui
+                .add_enabled(cancel_enabled, egui::Button::new("Cancel"))
+                .clicked()
+            {
+                open = false;
+            }
+        });
+    if let Some(action) = scan_popup_close_action(open) {
+        actions.push(action);
+    }
+    context.request_repaint();
+}
+
 fn draw_missing_file_notice(
     context: &egui::Context,
     state: &ApplicationState,
@@ -1876,21 +1965,18 @@ fn draw_scan_filter_bar(
 
         ui.separator();
         let target_controls_enabled = !state.scan_controls_disabled();
-        if ui
-            .add_enabled_ui(target_controls_enabled, |ui| {
-                ui.selectable_label(matches!(&state.scan_target, ScanTarget::All), "All")
-            })
-            .inner
-            .clicked()
-        {
-            actions.push(ApplicationAction::ChooseAll);
-        }
-        if ui
-            .add_enabled(target_controls_enabled, egui::Button::new("Custom..."))
-            .clicked()
-        {
-            actions.push(ApplicationAction::RequestCustomPicker);
-        }
+        ui.add_enabled_ui(target_controls_enabled, |ui| {
+            ui.menu_button("Scan", |ui| {
+                if ui.button("All available drives").clicked() {
+                    actions.push(ApplicationAction::ChooseAll);
+                    ui.close_menu();
+                }
+                if ui.button("Choose a folder/drive…").clicked() {
+                    actions.push(ApplicationAction::RequestCustomPicker);
+                    ui.close_menu();
+                }
+            });
+        });
 
         let target_label = match &state.scan_target {
             ScanTarget::All => "All available drives".to_owned(),
@@ -1902,46 +1988,18 @@ fn draw_scan_filter_bar(
         )
         .on_hover_text(target_label);
 
-        if matches!(&state.active_job, Some(ActiveJob::Scan { .. })) {
-            if let Some(ActiveJob::Scan {
-                cancel_requested, ..
-            }) = &state.active_job
-            {
-                if ui
-                    .add_enabled(!*cancel_requested, egui::Button::new("Cancel"))
-                    .clicked()
-                {
-                    actions.push(ApplicationAction::RequestCancellation);
-                }
-            }
-        } else if ui
+        if ui
             .add_enabled(
                 !state.scan_controls_disabled()
                     && match &state.scan_target {
                         ScanTarget::All => !state.available_drives.is_empty(),
                         ScanTarget::Custom(_) => true,
                     },
-                egui::Button::new(if state.mode_scanned(state.active_mode) {
-                    "Rescan"
-                } else {
-                    "Scan"
-                }),
+                egui::Button::new("Rescan"),
             )
             .clicked()
         {
             actions.push(ApplicationAction::RequestFullRescan);
-        }
-
-        if ui
-            .add_enabled(
-                state.selection.is_some()
-                    && !state.scan_controls_disabled()
-                    && state.pending_scan_target.is_none(),
-                egui::Button::new("Rescan selected folder"),
-            )
-            .clicked()
-        {
-            actions.push(ApplicationAction::RequestFolderRescan);
         }
     });
     if let Some(error) = &state.month_filter_error {
@@ -2057,6 +2115,17 @@ fn draw_results_toolbar(
             .clicked()
         {
             actions.push(ApplicationAction::OpenSelectedFolder);
+        }
+        if ui
+            .add_enabled(
+                state.selection.is_some()
+                    && !state.scan_controls_disabled()
+                    && state.pending_scan_target.is_none(),
+                egui::Button::new("Rescan selected folder"),
+            )
+            .clicked()
+        {
+            actions.push(ApplicationAction::RequestFolderRescan);
         }
 
         ui.separator();
@@ -2310,6 +2379,7 @@ impl eframe::App for App {
             );
         });
         draw_scan_confirmation(context, &self.state, &mut actions);
+        draw_scan_progress_popup(context, &self.state, &mut actions);
         draw_missing_file_notice(context, &self.state, &mut actions);
 
         let has_actions = !actions.is_empty();
@@ -2340,8 +2410,8 @@ mod tests {
     use crate::folder_tree::build_folder_tree;
 
     use super::{
-        compact_folder_chain, AdminStatus, ApplicationAction, ApplicationEffect, ApplicationState,
-        ResultsView, ScanKind, PAGE_SIZE,
+        compact_folder_chain, scan_popup_close_action, ActiveJob, AdminStatus, ApplicationAction,
+        ApplicationEffect, ApplicationState, ResultsView, ScanKind, PAGE_SIZE,
     };
 
     fn drives() -> Vec<PathBuf> {
@@ -3201,5 +3271,60 @@ mod tests {
         assert_eq!(deepest.files.len(), 1);
         assert!(label.ends_with("Trip"));
         assert!(label.contains("Photos"));
+    }
+
+    #[test]
+    fn scan_popup_close_maps_to_cancellation_only_when_closed() {
+        assert!(matches!(
+            scan_popup_close_action(false),
+            Some(ApplicationAction::RequestCancellation)
+        ));
+        assert!(scan_popup_close_action(true).is_none());
+    }
+
+    #[test]
+    fn scan_cancellation_keeps_progress_until_worker_terminal_event() {
+        let mut state = initialized_state(Mode::Media);
+        state.reduce(ApplicationAction::RequestFullRescan);
+        activate_queued_scan(&mut state);
+
+        state.reduce(ApplicationAction::RequestCancellation);
+        state.reduce(ApplicationAction::RequestCancellation);
+
+        assert!(state.is_busy());
+        assert!(!state.scan_cancel_controls_enabled());
+        assert_eq!(
+            state
+                .effects
+                .iter()
+                .filter(|effect| matches!(effect, ApplicationEffect::CancelWorker))
+                .count(),
+            1
+        );
+
+        state.reduce(ApplicationAction::ScanEvent(ScanEvent::Cancelled));
+        assert!(!state.is_busy());
+        assert!(state.status_message.contains("preserved"));
+    }
+
+    #[test]
+    fn elevated_scan_retains_exact_unicode_request_scopes() {
+        let mut state = initialized_state(Mode::Media);
+        let path = PathBuf::from(r"C:\Photos\Été");
+        state.reduce(ApplicationAction::RequestScan(
+            ScanRequest {
+                mode: Mode::Media,
+                scopes: vec![ScanScope::Recursive(path.clone())],
+            },
+            ScanKind::Full,
+            Some(ScanTarget::Custom(path.clone())),
+        ));
+        activate_queued_scan(&mut state);
+
+        assert!(matches!(
+            &state.active_job,
+            Some(ActiveJob::Scan { scopes, .. })
+                if scopes == &vec![ScanScope::Recursive(path)]
+        ));
     }
 }
