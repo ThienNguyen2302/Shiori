@@ -846,6 +846,32 @@ fn cancellation_at_reconcile_checkpoint_rolls_back_index_and_scan_state() {
 }
 
 #[test]
+fn missing_custom_root_warns_and_preserves_indexed_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("scan");
+    let database = dir.path().join("index.sqlite");
+    touch(&root.join("keep.jpg"));
+    let mut index = Index::open(&database).unwrap();
+    index
+        .reconcile(expect_finished(run(
+            &media_request(vec![ScanScope::Recursive(root.clone())]),
+            TestBoundary::default(),
+        )))
+        .unwrap();
+    fs::remove_dir_all(&root).unwrap();
+
+    let result = expect_finished(run(
+        &media_request(vec![ScanScope::Recursive(root.clone())]),
+        TestBoundary::default(),
+    ));
+    assert!(result.verified_directories.is_empty());
+    assert!(result.unverified_paths.contains(&root));
+    assert!(!result.warnings.is_empty());
+    index.reconcile(result).unwrap();
+    assert_eq!(index_paths(&index, Mode::Media), vec![root.join("keep.jpg")]);
+}
+
+#[test]
 fn spawned_scan_cancellation_does_not_reconcile() {
     let (dir, root) = build_fixture();
     let database = dir.path().join("index.sqlite");

@@ -36,7 +36,10 @@ pagination, and status, and show no error. Picker, validation, or persistence
 failures are reported and must not start a scan. A confirmed custom target
 remains selected if the user later cancels the scan confirmation or UAC flow.
 
-**Rescan** immediately scans the current target for the active mode. The
+**Rescan** immediately scans the exact current target for the active mode; it
+never widens a custom target to All. If that saved custom target is invalid,
+missing, or cannot be verified, Shiori reports the error and starts no scan. A
+scan that verifies no directories keeps all existing index entries. The
 selected-result **Rescan selected folder** action remains available next to
 result actions and requests a recursive scan of that folder. Each request uses
 the existing consent and privilege checks. A standard process shows the

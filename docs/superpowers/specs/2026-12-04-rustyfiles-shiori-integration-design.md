@@ -140,8 +140,10 @@ Scan/Rescan click follows. Picker cancellation leaves the previous target,
 filters, pagination, and status unchanged and is not an error. Report picker,
 validation, and persistence failures and do not start a scan on failure.
 
-Provide **Rescan** as a direct action that re-scans the current target for the
-active mode. Keep **Rescan selected folder** beside the selected-result
+Provide **Rescan** as a direct action that re-scans the exact current target for
+the active mode; it never widens a custom target to All. If that saved target is
+invalid, missing, or cannot be verified, report the error and keep unverified
+index entries. Keep **Rescan selected folder** beside the selected-result
 actions; it recursively scans that result's folder. If the user cancels the
 scan confirmation or UAC after selecting a custom target, keep that confirmed
 target and its aligned filters.
