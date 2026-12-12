@@ -2641,7 +2641,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_target_filters_and_pagination_change_only_when_scan_is_confirmed() {
+    fn custom_target_filters_align_before_standard_scan_confirmation() {
         let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
         state.admin_status = AdminStatus::Standard;
         state.scan_target = ScanTarget::Custom(PathBuf::from(r"C:\Photos"));
@@ -2655,9 +2655,10 @@ mod tests {
 
         state.reduce(ApplicationAction::RequestFullRescan);
         assert_eq!(state.pending_scan, Some(expected.clone()));
-        assert_eq!(state.drive_filter, Some(drives()[1].clone()));
-        assert_eq!(state.parent_filter, Some(PathBuf::from(r"D:\Old")));
-        assert_eq!(state.page_index, 4);
+        assert_eq!(state.drive_filter, Some(drives()[0].clone()));
+        assert_eq!(state.parent_filter, Some(PathBuf::from(r"C:\Photos")));
+        assert_eq!(state.page_index, 0);
+        assert!(state.query_dirty);
 
         state.reduce(ApplicationAction::ConfirmStandardScan);
         assert_eq!(state.drive_filter, Some(drives()[0].clone()));
@@ -3215,6 +3216,7 @@ mod tests {
     #[test]
     fn scan_with_no_verified_targets_reports_preserved_index() {
         let mut state = initialized_state(Mode::Media);
+        let scan_state_before = state.mode_scanned(Mode::Media);
         state.reduce(ApplicationAction::RequestFullRescan);
         activate_queued_scan(&mut state);
 
@@ -3228,7 +3230,7 @@ mod tests {
             },
         )));
 
-        assert!(!state.mode_scan_state[mode_index(Mode::Media)]);
+        assert_eq!(state.mode_scanned(Mode::Media), scan_state_before);
         assert!(state.status_message.contains("existing index entries were preserved"));
     }
 
@@ -3457,18 +3459,14 @@ mod tests {
         activate_queued_scan(&mut state);
 
         state.reduce(ApplicationAction::RequestCancellation);
-        state.reduce(ApplicationAction::RequestCancellation);
-
+        assert!(matches!(state.effects.as_slice(), [ApplicationEffect::CancelWorker]));
         assert!(state.is_busy());
         assert!(!state.scan_cancel_controls_enabled());
-        assert_eq!(
-            state
-                .effects
-                .iter()
-                .filter(|effect| matches!(effect, ApplicationEffect::CancelWorker))
-                .count(),
-            1
-        );
+
+        state.reduce(ApplicationAction::RequestCancellation);
+        assert!(state.effects.is_empty());
+        assert!(state.is_busy());
+        assert!(!state.scan_cancel_controls_enabled());
 
         state.reduce(ApplicationAction::ScanEvent(ScanEvent::Cancelled));
         assert!(!state.is_busy());
