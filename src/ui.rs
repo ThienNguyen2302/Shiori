@@ -130,7 +130,10 @@ enum ApplicationAction {
     SetCategory(Option<Category>),
     SetDriveFilter(Option<PathBuf>),
     SetParentFilter(Option<PathBuf>),
-    SetMonthFilter { year: String, month: String },
+    SetMonthFilter {
+        year: String,
+        month: String,
+    },
     ClearFilters,
     PreviousPage,
     NextPage,
@@ -1494,7 +1497,11 @@ impl App {
         let mut failure = None;
         if self.state.tree_dirty {
             let filter = self.state.tree_filter();
-            match self.index.as_ref().map(|index| index.folder_summaries(&filter)) {
+            match self
+                .index
+                .as_ref()
+                .map(|index| index.folder_summaries(&filter))
+            {
                 Some(Ok(summaries)) => {
                     self.state
                         .reduce(ApplicationAction::FolderSummariesLoaded(summaries));
@@ -3626,8 +3633,16 @@ mod tests {
         let mut state = initialized_state(Mode::Media);
         state.expand_ancestors_for_paths(&[PathBuf::from(r"C:\Photos\2024\Trip")]);
 
-        for folder in [r"C:\", r"C:\Photos", r"C:\Photos\2024", r"C:\Photos\2024\Trip"] {
-            assert!(state.folder_is_expanded(Path::new(folder)), "{folder} should be expanded");
+        for folder in [
+            r"C:\",
+            r"C:\Photos",
+            r"C:\Photos\2024",
+            r"C:\Photos\2024\Trip",
+        ] {
+            assert!(
+                state.folder_is_expanded(Path::new(folder)),
+                "{folder} should be expanded"
+            );
         }
         assert!(!state.folder_is_expanded(Path::new(r"D:\")));
     }

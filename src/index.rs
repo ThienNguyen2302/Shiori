@@ -208,7 +208,13 @@ impl Index {
         let (predicate, values) = filter_predicate(&filter)?;
         let transaction =
             Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)?;
-        let page = entry_page(&transaction, &predicate, values, filter.limit, filter.offset)?;
+        let page = entry_page(
+            &transaction,
+            &predicate,
+            values,
+            filter.limit,
+            filter.offset,
+        )?;
         transaction.commit()?;
         Ok(page)
     }
@@ -246,13 +252,18 @@ impl Index {
 
         let mut summaries: HashMap<Vec<u8>, FolderSummary> = HashMap::new();
         for (folder, count) in direct.into_values() {
-            for ancestor in folder.ancestors().filter(|ancestor| !ancestor.as_os_str().is_empty()) {
+            for ancestor in folder
+                .ancestors()
+                .filter(|ancestor| !ancestor.as_os_str().is_empty())
+            {
                 let key = path_key(ancestor);
-                summaries.entry(key.clone()).or_insert_with(|| FolderSummary {
-                    path: ancestor.to_path_buf(),
-                    path_key: key,
-                    matching_files: 0,
-                });
+                summaries
+                    .entry(key.clone())
+                    .or_insert_with(|| FolderSummary {
+                        path: ancestor.to_path_buf(),
+                        path_key: key,
+                        matching_files: 0,
+                    });
             }
             let key = path_key(&folder);
             if let Some(summary) = summaries.get_mut(&key) {
@@ -276,11 +287,16 @@ impl Index {
         values.push(Value::Blob(path_key(folder)));
         let transaction =
             Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)?;
-        let page = entry_page(&transaction, &predicate, values, filter.limit, filter.offset)?;
+        let page = entry_page(
+            &transaction,
+            &predicate,
+            values,
+            filter.limit,
+            filter.offset,
+        )?;
         transaction.commit()?;
         Ok(page)
     }
-
 
     pub fn reconcile(&mut self, result: ScanResult) -> Result<ReconcileReport, IndexError> {
         match self.reconcile_ref(&result, || false)? {
@@ -1136,7 +1152,8 @@ fn filter_predicate(filter: &QueryFilter) -> Result<(String, Vec<Value>), IndexE
     }
 
     if let Some((year, month)) = filter.modified_month {
-        clauses.push("strftime('%Y-%m', modified_timestamp, 'unixepoch', 'localtime') = ?".to_owned());
+        clauses
+            .push("strftime('%Y-%m', modified_timestamp, 'unixepoch', 'localtime') = ?".to_owned());
         values.push(Value::Text(format!("{year:04}-{month:02}")));
     }
 

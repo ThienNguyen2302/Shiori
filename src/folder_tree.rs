@@ -39,7 +39,10 @@ impl FolderTreeNode {
 /// Builds drive-rooted trees from folder summaries (direct matching-file counts for every
 /// ancestor folder) and the files of expanded folders. Summaries for the same drive merge into
 /// one tree, and counts roll up from each folder's direct count plus its descendants.
-pub fn build_folder_tree(summaries: &[FolderSummary], child_pages: &[Entry]) -> Vec<FolderTreeNode> {
+pub fn build_folder_tree(
+    summaries: &[FolderSummary],
+    child_pages: &[Entry],
+) -> Vec<FolderTreeNode> {
     let mut roots = Vec::new();
     for summary in summaries {
         if let Some(node) = node_for(&mut roots, &summary.path) {
@@ -66,7 +69,10 @@ fn ancestor_chain(folder: &Path) -> Vec<PathBuf> {
 }
 
 /// Returns the node for `folder`, creating its drive-rooted ancestor chain as needed.
-fn node_for<'a>(roots: &'a mut Vec<FolderTreeNode>, folder: &Path) -> Option<&'a mut FolderTreeNode> {
+fn node_for<'a>(
+    roots: &'a mut Vec<FolderTreeNode>,
+    folder: &Path,
+) -> Option<&'a mut FolderTreeNode> {
     let chain = ancestor_chain(folder);
     let (first, rest) = chain.split_first()?;
     let mut node = find_or_push(roots, first);
@@ -98,7 +104,6 @@ fn sort_and_roll_up(nodes: &mut [FolderTreeNode]) -> u64 {
     }
     total
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -204,4 +209,3 @@ mod tests {
         assert!(build_folder_tree(&[], &[]).is_empty());
     }
 }
-
