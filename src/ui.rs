@@ -2463,7 +2463,15 @@ fn draw_tree_node(
         return;
     }
     for child in &node.folders {
-        draw_tree_node(ui, child, depth + 1, state, actions, show_size, show_details);
+        draw_tree_node(
+            ui,
+            child,
+            depth + 1,
+            state,
+            actions,
+            show_size,
+            show_details,
+        );
     }
     let file_indent = (depth + 1) as f32 * TREE_INDENT + TREE_INDENT;
     for entry in &node.files {
@@ -2662,7 +2670,7 @@ mod tests {
     use crate::folder_tree::build_folder_tree;
 
     use super::{
-        compact_folder_chain, mode_index, scan_popup_close_action, ActiveJob, AdminStatus, App,
+        compact_folder_chain, scan_popup_close_action, ActiveJob, AdminStatus, App,
         ApplicationAction, ApplicationEffect, ApplicationState, ResultsView, ScanKind, PAGE_SIZE,
     };
 
@@ -3449,7 +3457,9 @@ mod tests {
         )));
 
         assert_eq!(state.mode_scanned(Mode::Media), scan_state_before);
-        assert!(state.status_message.contains("existing index entries were preserved"));
+        assert!(state
+            .status_message
+            .contains("existing index entries were preserved"));
     }
 
     fn state_with_selected_photo() -> (ApplicationState, Entry) {
@@ -3721,7 +3731,10 @@ mod tests {
         activate_queued_scan(&mut state);
 
         state.reduce(ApplicationAction::RequestCancellation);
-        assert!(matches!(state.effects.as_slice(), [ApplicationEffect::CancelWorker]));
+        assert!(matches!(
+            state.effects.as_slice(),
+            [ApplicationEffect::CancelWorker]
+        ));
         assert!(state.is_busy());
         assert!(!state.scan_cancel_controls_enabled());
 
