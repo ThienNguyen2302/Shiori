@@ -725,6 +725,110 @@ fn parent_filter_is_recursive_component_safe_and_composes_with_filters_and_pages
 }
 
 #[test]
+fn folder_summaries_report_direct_counts_and_zero_count_ancestors() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let photos = root.join("Photos");
+    let nested = photos.join("Nested");
+    let mut index = Index::open(root.join("index.sqlite")).unwrap();
+    index
+        .reconcile(scanned(
+            Mode::Media,
+            vec![
+                entry(&photos.join("direct.jpg"), Mode::Media, Category::Image, 1),
+                entry(&nested.join("deep.jpg"), Mode::Media, Category::Image, 1),
+                entry(&nested.join("deep2.jpg"), Mode::Media, Category::Image, 1),
+            ],
+            vec![photos.clone(), nested.clone()],
+        ))
+        .unwrap();
+
+    let summaries = index
+        .folder_summaries(&QueryFilter::new(Mode::Media))
+        .unwrap();
+    let count = |folder: &Path| {
+        summaries
+            .iter()
+            .find(|summary| summary.path_key == path_key(folder))
+            .map(|summary| summary.matching_files)
+    };
+    assert_eq!(count(&photos), Some(1));
+    assert_eq!(count(&nested), Some(2));
+    assert_eq!(count(root), Some(0));
+}
+
+#[test]
+fn folder_summaries_respect_active_filters() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let photos = root.join("Photos");
+    let nested = photos.join("Nested");
+    let mut index = Index::open(root.join("index.sqlite")).unwrap();
+    index
+        .reconcile(scanned(
+            Mode::Media,
+            vec![
+                entry(&nested.join("deep.jpg"), Mode::Media, Category::Image, 1),
+                entry(&nested.join("deep2.jpg"), Mode::Media, Category::Image, 1),
+            ],
+            vec![photos.clone(), nested.clone()],
+        ))
+        .unwrap();
+
+    let mut filter = QueryFilter::new(Mode::Media);
+    filter.search = Some("deep2".to_owned());
+    let summaries = index.folder_summaries(&filter).unwrap();
+    let count = |folder: &Path| {
+        summaries
+            .iter()
+            .find(|summary| summary.path_key == path_key(folder))
+            .map(|summary| summary.matching_files)
+    };
+    assert_eq!(count(&nested), Some(1));
+    assert_eq!(count(&photos), Some(0));
+}
+
+#[test]
+fn folder_children_page_only_direct_files_of_the_requested_folder() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let photos = root.join("Photos");
+    let nested = photos.join("Nested");
+    let mut index = Index::open(root.join("index.sqlite")).unwrap();
+    index
+        .reconcile(scanned(
+            Mode::Media,
+            vec![
+                entry(&photos.join("direct.jpg"), Mode::Media, Category::Image, 1),
+                entry(&nested.join("deep.jpg"), Mode::Media, Category::Image, 1),
+                entry(&nested.join("deep2.jpg"), Mode::Media, Category::Image, 1),
+            ],
+            vec![photos.clone(), nested.clone()],
+        ))
+        .unwrap();
+
+    let photos_page = index
+        .folder_children(&QueryFilter::new(Mode::Media), &photos)
+        .unwrap();
+    assert_eq!(photos_page.total, 1);
+    assert_eq!(photos_page.entries.len(), 1);
+
+    let mut filter = QueryFilter::new(Mode::Media);
+    filter.limit = 1;
+    let first = index.folder_children(&filter, &nested).unwrap();
+    filter.offset = 1;
+    let second = index.folder_children(&filter, &nested).unwrap();
+    assert_eq!(first.total, 2);
+    assert_eq!(first.entries.len(), 1);
+    assert_eq!(second.entries.len(), 1);
+    assert_ne!(first.entries[0].full_path, second.entries[0].full_path);
+    assert!(second
+        .entries
+        .iter()
+        .all(|item| item.parent_folder == nested));
+}
+
+#[test]
 fn ascii_case_variant_entries_deduplicate_to_one_row_with_last_display_path() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

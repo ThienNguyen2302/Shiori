@@ -167,14 +167,23 @@ Available actions include:
 
 ### Browsing results
 
-Results can be shown as a **Folder Tree** or a **Flat List**. The tree is built
-only from the current filtered result page, so it stays fast and does not list
-every folder on disk.
+Results can be shown as a **Folder Tree** or a **Flat List**. The tree is
+anchored at each drive root (for example `C:\`) and shows the intermediate
+ancestor folders down to every matching file, so a deep folder such as
+`C:\Users\HP\Screenshots` is never shown as a disconnected top-level root. The
+tree reflects every file matching the current mode and filters, loaded from
+the index in pages rather than from the full result list.
 
+- Scanning another folder on the same drive merges into the existing tree
+  without rescanning the whole drive or dropping existing branches.
+- When results change, ancestors of folders with matching files are expanded
+  automatically so the matching contents are visible. Collapsing a folder
+  keeps it collapsed until the next filter or scan change.
 - Click a folder's arrow to expand or collapse it without changing filters.
 - Click a folder's name to filter results to that folder and its subfolders;
   clicking the already-active folder name expands or collapses it.
-- Folders that contain only a single subfolder and no files on the page are
+- Long folder names are truncated; hover to see the full path.
+- Folders that contain only a single subfolder and no direct files are
   shown as one combined row.
 - The parent-folder filter is recursive: it includes all subfolders.
 - Sizes are shown in readable units (B, KB, MB, GB) and modification times as

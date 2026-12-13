@@ -1,0 +1,1672 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Shiori — Scan Flow & Toolbar UI Prototype</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      color-scheme: light;
+    }
+
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background-color: #eef1f5;
+      color: #0f172a;
+    }
+
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Animated indeterminate progress bar */
+    @keyframes shiori-indeterminate {
+      0% {
+        transform: translateX(-110%);
+      }
+      50% {
+        transform: translateX(135%);
+      }
+      100% {
+        transform: translateX(340%);
+      }
+    }
+
+    .indeterminate-bar {
+      width: 38%;
+      animation: shiori-indeterminate 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+
+    .indeterminate-bar.paused {
+      animation-play-state: paused;
+      opacity: 0.45;
+    }
+
+    /* Subtle custom scrollbars for desktop feel */
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+
+    ::-webkit-scrollbar-track {
+      background: #f1f5f9;
+      border-radius: 9999px;
+    }
+
+    ::-webkit-scrollbar-thumb {
+      background: #cbd5e1;
+      border-radius: 9999px;
+    }
+
+    ::-webkit-scrollbar-thumb:hover {
+      background: #94a3b8;
+    }
+  </style>
+</head>
+<body class="min-h-screen py-5 px-3 sm:px-6 text-slate-900 antialiased selection:bg-sky-200 selection:text-slate-900">
+  <!-- Outer Prototype Workbench Controls -->
+  <div class="max-w-[1360px] mx-auto mb-4">
+    <div class="bg-white/95 backdrop-blur border border-slate-200/90 rounded-xl shadow-sm px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-xs font-semibold uppercase tracking-wider text-slate-500 mr-1">Viewport Width:</span>
+        <button
+          id="preset-1280"
+          type="button"
+          onclick="setViewportWidth(1280)"
+          class="preset-btn px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition cursor-pointer"
+        >
+          Desktop 1280px
+        </button>
+        <button
+          id="preset-920"
+          type="button"
+          onclick="setViewportWidth(920)"
+          class="preset-btn px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition cursor-pointer"
+        >
+          Split 920px
+        </button>
+        <button
+          id="preset-660"
+          type="button"
+          onclick="setViewportWidth(660)"
+          class="preset-btn px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition cursor-pointer"
+        >
+          Narrow 660px
+        </button>
+        <span id="width-readout" class="ml-1 text-xs font-medium text-slate-500 tabular-nums">1280px</span>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onclick="togglePrivilege()"
+          class="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+          title="Toggle between Standard user and Administrator"
+        >
+          Role: <span id="priv-toggle-label" class="font-semibold">Administrator</span>
+        </button>
+        <button
+          type="button"
+          onclick="demoMergeSiblingFolder()"
+          class="px-3 py-1.5 text-xs font-medium rounded-lg border border-sky-200 bg-sky-50 text-sky-800 hover:bg-sky-100 transition cursor-pointer"
+          title="Scan C:\Users\HP\Pictures and merge under C:\ without resetting existing indexed nodes"
+        >
+          Demo Merge C:\…\Pictures
+        </button>
+        <button
+          type="button"
+          onclick="demoMergeNestedFolder()"
+          class="px-3 py-1.5 text-xs font-medium rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 transition cursor-pointer"
+          title="Scan nested C:\Users\HP\OneDrive\Desktop\Games\shadPS4\saves and merge into shared ancestors"
+        >
+          Demo Nested …\saves
+        </button>
+        <button
+          type="button"
+          onclick="openProgressDemo()"
+          class="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+        >
+          Progress Modal
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Resizable Desktop Window Shell -->
+  <div class="w-full overflow-x-auto pb-4">
+    <div
+      id="shiori-window"
+      style="width: 1280px; min-width: 440px; max-width: 100%;"
+      class="relative mx-auto bg-[#f8fafc] border border-slate-300/90 rounded-xl shadow-lg overflow-hidden transition-[width] duration-200 ease-out"
+    >
+      <!-- 1. TOP BAR -->
+      <header class="bg-white border-b border-slate-200/90 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-3 min-w-0">
+          <div class="flex items-center gap-2 shrink-0">
+            <div class="w-7 h-7 rounded-lg bg-slate-900 text-white flex items-center justify-center shadow-2xs">
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
+              </svg>
+            </div>
+            <span class="text-base font-semibold tracking-tight text-slate-900">Shiori</span>
+          </div>
+
+          <span class="h-4 w-px bg-slate-200 shrink-0" aria-hidden="true"></span>
+
+          <!-- Mode Switcher: Media | Docs -->
+          <div role="group" aria-label="Index mode" class="inline-flex items-center p-0.5 rounded-lg bg-slate-100 border border-slate-200/80 shrink-0">
+            <button
+              id="mode-media"
+              type="button"
+              onclick="setMode('Media')"
+              class="px-3 py-1 text-xs font-medium rounded-md transition cursor-pointer"
+            >
+              Media
+            </button>
+            <button
+              id="mode-docs"
+              type="button"
+              onclick="setMode('Docs')"
+              class="px-3 py-1 text-xs font-medium rounded-md transition cursor-pointer"
+            >
+              Docs
+            </button>
+          </div>
+
+          <!-- Privilege Pill -->
+          <span
+            id="privilege-badge"
+            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border shrink-0 transition"
+          >
+            <span id="privilege-dot" class="w-1.5 h-1.5 rounded-full"></span>
+            <span id="privilege-text">Administrator</span>
+          </span>
+        </div>
+
+        <div class="flex items-center gap-2 text-xs text-slate-500 min-w-0">
+          <span class="text-[11px] text-slate-400 hidden sm:inline">Active scan target:</span>
+          <span
+            id="header-target-summary"
+            class="font-mono text-[11px] bg-slate-100 text-slate-700 px-2 py-0.5 rounded border border-slate-200/80 truncate max-w-[260px]"
+            title=""
+          >
+            All available drives
+          </span>
+        </div>
+      </header>
+
+      <!-- 2. FILTER & SCAN BAR (horizontal_wrapped + scrollable) -->
+      <section aria-label="Filter and scan toolbar" class="bg-white/95 border-b border-slate-200/90 px-4 py-2.5 max-h-44 overflow-y-auto">
+        <div class="flex flex-wrap items-center justify-between gap-2.5">
+          <!-- Wrapped Filter Controls -->
+          <div class="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+            <!-- Search Input -->
+            <div class="relative min-w-[165px] flex-1 max-w-[235px]">
+              <svg class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="8" />
+                <path d="m21 21-4.3-4.3" />
+              </svg>
+              <input
+                id="search-input"
+                type="text"
+                value=""
+                oninput="state.search = this.value; render();"
+                placeholder="Name, extension, or path"
+                class="w-full pl-8 pr-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 transition"
+              />
+            </div>
+
+            <!-- Type Dropdown -->
+            <label class="inline-flex items-center gap-1.5 text-xs text-slate-600 shrink-0">
+              <span class="font-medium text-slate-500">Type</span>
+              <select
+                id="type-select"
+                onchange="state.typeFilter = this.value; render();"
+                class="px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-300 rounded-lg text-slate-800 hover:border-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 cursor-pointer transition"
+              >
+                <option value="All">All</option>
+                <option value="Image">Image</option>
+                <option value="Video">Video</option>
+                <option value="Audio">Audio</option>
+                <option value="Document">Document</option>
+                <option value="Archive">Archive</option>
+              </select>
+            </label>
+
+            <!-- Drive Dropdown -->
+            <label class="inline-flex items-center gap-1.5 text-xs text-slate-600 shrink-0">
+              <span class="font-medium text-slate-500">Drive</span>
+              <select
+                id="drive-select"
+                onchange="handleDriveFilterChange(this.value)"
+                class="px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-300 rounded-lg text-slate-800 hover:border-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 cursor-pointer transition"
+              >
+                <option value="All">All</option>
+                <option value="C:\">C:\</option>
+                <option value="D:\">D:\</option>
+              </select>
+            </label>
+
+            <!-- Month Filter (YYYY - MM) -->
+            <div class="inline-flex items-center gap-1 text-xs text-slate-600 shrink-0">
+              <span class="font-medium text-slate-500 mr-0.5">Month</span>
+              <input
+                id="month-year"
+                type="text"
+                maxlength="4"
+                inputmode="numeric"
+                placeholder="YYYY"
+                value="2026"
+                oninput="state.monthYear = this.value; render();"
+                class="w-14 px-2 py-1.5 text-xs text-center tabular-nums bg-white border border-slate-300 rounded-lg text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 transition"
+              />
+              <span class="text-slate-400 font-medium">-</span>
+              <input
+                id="month-mm"
+                type="text"
+                maxlength="2"
+                inputmode="numeric"
+                placeholder="MM"
+                value="10"
+                oninput="state.monthMm = this.value; render();"
+                class="w-11 px-2 py-1.5 text-xs text-center tabular-nums bg-white border border-slate-300 rounded-lg text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 transition"
+              />
+            </div>
+
+            <!-- Clear all filters -->
+            <button
+              type="button"
+              onclick="clearAllFilters()"
+              class="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 transition cursor-pointer shrink-0"
+            >
+              Clear all filters
+            </button>
+          </div>
+
+          <!-- Grouped Scan + Rescan Controls (Kept Adjacent Together) -->
+          <div id="scan-action-group" class="relative inline-flex items-center gap-2 bg-slate-100 border border-slate-200/90 rounded-xl px-2 py-1 shrink-0">
+            <!-- Bounded Current Target Readout (Hover for full path) -->
+            <span
+              id="toolbar-target-chip"
+              title="All available drives"
+              class="hidden md:inline-flex items-center max-w-[165px] px-2 py-1 rounded-md bg-white border border-slate-200/80 font-mono text-[11px] text-slate-700 truncate"
+            >
+              All available drives
+            </span>
+
+            <!-- Scan Dropdown Button -->
+            <div class="relative">
+              <button
+                id="scan-dropdown-btn"
+                type="button"
+                onclick="toggleScanMenu(event)"
+                class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-sky-600 text-white hover:bg-sky-700 active:bg-sky-800 shadow-2xs transition cursor-pointer"
+              >
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <polygon points="5 3 19 12 5 21 5 3" />
+                </svg>
+                <span>Scan</span>
+                <svg class="w-3.5 h-3.5 opacity-90" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+
+              <!-- Dropdown Choices: All available drives | Choose a folder/drive… -->
+              <div
+                id="scan-dropdown-menu"
+                class="hidden absolute right-0 mt-1.5 w-72 bg-white border border-slate-200 rounded-xl shadow-xl py-1.5 z-30"
+              >
+                <button
+                  type="button"
+                  onclick="requestScanForTarget('All available drives', ['C:\\', 'D:\\'], true)"
+                  class="w-full text-left px-3.5 py-2.5 hover:bg-sky-50 flex flex-col gap-0.5 transition cursor-pointer"
+                >
+                  <span class="text-xs font-semibold text-slate-900">All available drives</span>
+                  <span class="text-[11px] text-slate-500">Scan C:\ and D:\ immediately (prompts Admin only if Standard user)</span>
+                </button>
+
+                <div class="my-1 border-t border-slate-100"></div>
+
+                <button
+                  type="button"
+                  onclick="openFolderPickerModal()"
+                  class="w-full text-left px-3.5 py-2.5 hover:bg-sky-50 flex flex-col gap-0.5 transition cursor-pointer"
+                >
+                  <span class="text-xs font-semibold text-slate-900">Choose a folder/drive…</span>
+                  <span class="text-[11px] text-slate-500">Pick a folder or drive and start scanning immediately</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Direct Rescan Button (Strictly re-scans current target only) -->
+            <button
+              id="rescan-btn"
+              type="button"
+              onclick="requestRescanCurrentTarget()"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-white border border-slate-300 text-slate-800 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+              title="Re-scan only the current target (no elevation toggle here; never widens to All)"
+            >
+              <svg class="w-3.5 h-3.5 text-slate-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+                <path d="M21 3v5h-5" />
+                <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+                <path d="M8 16H3v5" />
+              </svg>
+              <span>Rescan</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. RESULTS ACTION & VIEW TOOLBAR -->
+      <section aria-label="Results actions and pagination" class="bg-slate-50 border-b border-slate-200/90 px-4 py-2 flex flex-wrap items-center justify-between gap-2.5">
+        <div class="flex flex-wrap items-center gap-2 min-w-0">
+          <!-- Folder Tree | Flat List -->
+          <div role="group" aria-label="Result view mode" class="inline-flex items-center p-0.5 rounded-lg bg-slate-200/75 border border-slate-300/60 shrink-0">
+            <button
+              id="view-tree"
+              type="button"
+              onclick="setViewMode('Folder Tree')"
+              class="px-2.5 py-1 text-xs font-medium rounded-md transition cursor-pointer"
+            >
+              Folder Tree
+            </button>
+            <button
+              id="view-list"
+              type="button"
+              onclick="setViewMode('Flat List')"
+              class="px-2.5 py-1 text-xs font-medium rounded-md transition cursor-pointer"
+            >
+              Flat List
+            </button>
+          </div>
+
+          <span class="h-4 w-px bg-slate-300/80 hidden sm:inline-block" aria-hidden="true"></span>
+
+          <!-- Result Actions -->
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              id="action-open"
+              type="button"
+              onclick="runResultAction('Open')"
+              class="px-2.5 py-1 text-xs font-medium rounded-lg border transition cursor-pointer"
+            >
+              Open
+            </button>
+            <button
+              id="action-open-with"
+              type="button"
+              onclick="runResultAction('Open with…')"
+              class="px-2.5 py-1 text-xs font-medium rounded-lg border transition cursor-pointer"
+            >
+              Open with…
+            </button>
+            <button
+              id="action-open-folder"
+              type="button"
+              onclick="runResultAction('Open containing folder')"
+              class="px-2.5 py-1 text-xs font-medium rounded-lg border transition cursor-pointer"
+            >
+              Open containing folder
+            </button>
+            <button
+              id="action-rescan-folder"
+              type="button"
+              onclick="runResultAction('Rescan selected folder')"
+              class="px-2.5 py-1 text-xs font-medium rounded-lg border transition cursor-pointer"
+            >
+              Rescan selected folder
+            </button>
+          </div>
+        </div>
+
+        <!-- Pagination -->
+        <div class="flex flex-wrap items-center gap-2 text-xs text-slate-600 tabular-nums shrink-0">
+          <button
+            id="page-prev"
+            type="button"
+            onclick="changePage(-1)"
+            class="px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-45 disabled:pointer-events-none transition cursor-pointer"
+          >
+            Previous
+          </button>
+          <span id="page-summary" class="px-1.5 font-medium text-slate-700">page 1 of 1</span>
+          <button
+            id="page-next"
+            type="button"
+            onclick="changePage(1)"
+            class="px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-45 disabled:pointer-events-none transition cursor-pointer"
+          >
+            Next
+          </button>
+        </div>
+      </section>
+
+      <!-- MAIN CONTENT: STATUS + DRIVE-ROOTED HIERARCHICAL TREE / FLAT LIST -->
+      <main class="p-4 space-y-3">
+        <!-- Status Bar -->
+        <div
+          id="status-banner"
+          class="flex items-center justify-between gap-3 px-3.5 py-2 rounded-lg border text-xs bg-white border-slate-200 text-slate-700"
+        >
+          <div class="flex items-center gap-2 min-w-0">
+            <span id="status-dot" class="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
+            <span id="status-message" class="truncate font-medium">
+              Anchored at drive root C:\ with shared ancestor folders. Scan another folder on C:\ to see natural merging.
+            </span>
+          </div>
+          <span id="result-count-pill" class="text-[11px] font-medium text-slate-500 tabular-nums shrink-0"></span>
+        </div>
+
+        <!-- Results Surface (Scrollable Both Axes at Narrow Widths) -->
+        <div class="bg-white border border-slate-200/90 rounded-xl shadow-2xs overflow-hidden">
+          <div class="px-3.5 py-2 bg-slate-50/90 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+            <div class="flex items-center gap-2 min-w-0">
+              <span>Mode: <strong id="view-mode-caption" class="text-slate-700">Folder Tree</strong></span>
+              <span class="text-slate-300">•</span>
+              <span class="truncate">Drive-rooted hierarchy merges sibling & nested folders without resetting C:\</span>
+            </div>
+            <button
+              type="button"
+              onclick="expandAllMergedNodes()"
+              class="text-sky-700 hover:text-sky-900 font-medium shrink-0 cursor-pointer"
+            >
+              Expand all
+            </button>
+          </div>
+
+          <div class="overflow-x-auto max-h-[420px] overflow-y-auto">
+            <table id="results-table" class="w-full text-left border-collapse text-xs">
+              <thead id="results-thead" class="sticky top-0 z-10 bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500"></thead>
+              <tbody id="results-tbody" class="divide-y divide-slate-100"></tbody>
+            </table>
+          </div>
+        </div>
+      </main>
+
+      <!-- MODAL A: SIMULATED NATIVE FOLDER / DRIVE PICKER -->
+      <div
+        id="picker-modal-backdrop"
+        class="hidden absolute inset-0 z-40 bg-slate-900/35 backdrop-blur-[1px] flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="picker-modal-title"
+      >
+        <div class="w-full max-w-lg bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden">
+          <div class="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+            <h2 id="picker-modal-title" class="text-sm font-semibold text-slate-900">Choose a folder or drive…</h2>
+            <button
+              type="button"
+              onclick="closePickerModal()"
+              aria-label="Cancel folder picker"
+              class="w-7 h-7 rounded-lg inline-flex items-center justify-center text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
+            >
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path d="M18 6 6 18" />
+                <path d="m6 6 12 12" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="p-5 space-y-3.5 text-xs">
+            <p class="text-slate-600">
+              Selecting a target immediately persists it and starts the scan flow (no extra Scan/Rescan click needed).
+            </p>
+
+            <div class="space-y-1.5">
+              <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Quick Targets</div>
+              <button
+                type="button"
+                onclick="confirmPickedTarget('C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\documents\\Screenshots', ['C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\documents\\Screenshots'], true)"
+                class="w-full text-left px-3 py-2 rounded-xl border border-slate-200 hover:border-sky-300 hover:bg-sky-50/60 transition cursor-pointer"
+              >
+                <div class="font-mono text-[11px] font-medium text-slate-900 truncate">C:\Users\HP\OneDrive\Desktop\Games\shadPS4\documents\Screenshots</div>
+                <div class="text-[11px] text-slate-500">Nested folder under C:\Users\HP\OneDrive\Desktop\Games\shadPS4</div>
+              </button>
+
+              <button
+                type="button"
+                onclick="confirmPickedTarget('C:\\Users\\HP\\Pictures', ['C:\\Users\\HP\\Pictures'], true)"
+                class="w-full text-left px-3 py-2 rounded-xl border border-slate-200 hover:border-sky-300 hover:bg-sky-50/60 transition cursor-pointer"
+              >
+                <div class="font-mono text-[11px] font-medium text-slate-900 truncate">C:\Users\HP\Pictures</div>
+                <div class="text-[11px] text-slate-500">Sibling folder under C:\Users\HP — merges under shared C:\Users\HP</div>
+              </button>
+
+              <button
+                type="button"
+                onclick="confirmPickedTarget('C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\saves', ['C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\saves'], true)"
+                class="w-full text-left px-3 py-2 rounded-xl border border-slate-200 hover:border-sky-300 hover:bg-sky-50/60 transition cursor-pointer"
+              >
+                <div class="font-mono text-[11px] font-medium text-slate-900 truncate">C:\Users\HP\OneDrive\Desktop\Games\shadPS4\saves</div>
+                <div class="text-[11px] text-slate-500">Sub-branch under shadPS4 — merges alongside documents\Screenshots</div>
+              </button>
+
+              <button
+                type="button"
+                onclick="confirmPickedTarget('D:\\MediaVault', ['D:\\MediaVault'], true)"
+                class="w-full text-left px-3 py-2 rounded-xl border border-slate-200 hover:border-sky-300 hover:bg-sky-50/60 transition cursor-pointer"
+              >
+                <div class="font-mono text-[11px] font-medium text-slate-900 truncate">D:\MediaVault</div>
+                <div class="text-[11px] text-slate-500">Separate drive root D:\</div>
+              </button>
+
+              <button
+                type="button"
+                onclick="confirmPickedTarget('Z:\\Unavailable\\MissingDir', ['Z:\\Unavailable\\MissingDir'], false)"
+                class="w-full text-left px-3 py-2 rounded-xl border border-amber-200 bg-amber-50/50 hover:bg-amber-100/60 transition cursor-pointer"
+              >
+                <div class="font-mono text-[11px] font-medium text-amber-950 truncate">Z:\Unavailable\MissingDir</div>
+                <div class="text-[11px] text-amber-800">Missing target — tests non-fallback error when Rescan is clicked</div>
+              </button>
+            </div>
+
+            <div class="pt-1 flex items-center gap-2">
+              <input
+                id="custom-path-input"
+                type="text"
+                placeholder="Or type a custom path, e.g. C:\Users\HP\Videos"
+                class="flex-1 px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500"
+              />
+              <button
+                type="button"
+                onclick="submitTypedCustomPath()"
+                class="px-3.5 py-2 text-xs font-semibold rounded-lg bg-sky-600 text-white hover:bg-sky-700 cursor-pointer shrink-0"
+              >
+                Select & Scan
+              </button>
+            </div>
+
+            <div class="pt-2 flex justify-end border-t border-slate-100">
+              <button
+                type="button"
+                onclick="closePickerModal()"
+                class="px-4 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL B: CONFIRM SCAN (SHOWN ONLY WHEN STARTING AS STANDARD USER) -->
+      <div
+        id="confirm-modal-backdrop"
+        class="hidden absolute inset-0 z-40 bg-slate-900/35 backdrop-blur-[1px] flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="confirm-modal-title"
+      >
+        <div class="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden">
+          <div class="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+            <h2 id="confirm-modal-title" class="text-sm font-semibold text-slate-900">Confirm scan</h2>
+            <button
+              type="button"
+              onclick="resolveConfirmScan('Cancel')"
+              aria-label="Close confirmation"
+              class="w-7 h-7 rounded-lg inline-flex items-center justify-center text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
+            >
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path d="M18 6 6 18" />
+                <path d="m6 6 12 12" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="p-5 space-y-4 text-xs">
+            <p class="text-slate-600 leading-relaxed">
+              You are running as <strong class="text-slate-800">Standard user</strong>. Choose how to run this scan for:
+            </p>
+            <div id="confirm-target-box" class="px-3 py-2 rounded-lg bg-slate-100 border border-slate-200 font-mono text-[11px] text-slate-800 truncate"></div>
+
+            <div class="flex flex-col gap-2.5 pt-1">
+              <button
+                type="button"
+                onclick="resolveConfirmScan('Full Scan (Administrator)')"
+                class="w-full py-2.5 px-4 text-xs font-semibold rounded-xl bg-sky-600 text-white hover:bg-sky-700 transition cursor-pointer text-center"
+              >
+                Full Scan (Administrator)
+              </button>
+              <button
+                type="button"
+                onclick="resolveConfirmScan('Standard Scan')"
+                class="w-full py-2.5 px-4 text-xs font-semibold rounded-xl border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 transition cursor-pointer text-center"
+              >
+                Standard Scan
+              </button>
+              <button
+                type="button"
+                onclick="resolveConfirmScan('Cancel')"
+                class="w-full py-2 px-4 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 transition cursor-pointer text-center"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL C: CANCELLABLE SCAN PROGRESS POPUP -->
+      <div
+        id="progress-modal-backdrop"
+        class="hidden absolute inset-0 z-50 bg-slate-900/35 backdrop-blur-[1px] flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="progress-modal-title"
+      >
+        <div class="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden">
+          <div class="px-5 py-3.5 bg-slate-50/90 border-b border-slate-200/80 flex items-center justify-between gap-3">
+            <div class="flex items-center gap-2">
+              <span class="w-2.5 h-2.5 rounded-full bg-sky-500 animate-pulse"></span>
+              <h2 id="progress-modal-title" class="text-sm font-semibold text-slate-900">Scanning Index</h2>
+            </div>
+
+            <button
+              id="popup-close-btn"
+              type="button"
+              onclick="requestScanCancellation('close')"
+              aria-label="Close and request scan cancellation"
+              class="w-7 h-7 rounded-lg inline-flex items-center justify-center text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none transition cursor-pointer"
+            >
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path d="M18 6 6 18" />
+                <path d="m6 6 12 12" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="p-5 space-y-4">
+            <div class="grid grid-cols-2 gap-3 text-xs bg-slate-50 border border-slate-200/70 rounded-xl p-3">
+              <div>
+                <div class="text-[11px] font-medium text-slate-400 uppercase tracking-wider">Mode</div>
+                <div id="popup-mode" class="mt-0.5 font-semibold text-slate-800">Media</div>
+              </div>
+              <div class="min-w-0">
+                <div class="text-[11px] font-medium text-slate-400 uppercase tracking-wider">Target / Scope</div>
+                <div id="popup-target" class="mt-0.5 font-semibold text-slate-800 truncate" title="">All available drives</div>
+              </div>
+            </div>
+
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between text-xs">
+                <span id="popup-status-text" class="font-medium text-slate-700">Scanning files and directories…</span>
+                <span class="text-[11px] font-medium text-sky-700 bg-sky-50 border border-sky-200/80 px-2 py-0.5 rounded-full">
+                  Indeterminate
+                </span>
+              </div>
+              <div class="w-full h-2.5 rounded-full bg-slate-100 border border-slate-200/80 overflow-hidden">
+                <div id="popup-indeterminate-bar" class="h-full rounded-full bg-gradient-to-r from-sky-500 via-sky-600 to-indigo-500 indeterminate-bar"></div>
+              </div>
+            </div>
+
+            <div class="space-y-2 text-xs">
+              <div class="flex items-center justify-between py-1.5 px-3 rounded-lg bg-slate-50 border border-slate-200/60">
+                <span class="text-slate-500 font-medium">Scanned items</span>
+                <span id="popup-scanned-count" class="font-semibold text-slate-900 tabular-nums">0</span>
+              </div>
+              <div class="py-1.5 px-3 rounded-lg bg-slate-50 border border-slate-200/60">
+                <div class="text-[11px] text-slate-400 font-medium mb-0.5">Current path</div>
+                <div id="popup-current-path" class="font-mono text-[11px] text-slate-700 truncate" title="">—</div>
+              </div>
+            </div>
+
+            <div
+              id="popup-cancelling-banner"
+              class="hidden items-center gap-2 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs font-medium text-amber-900"
+            >
+              <svg class="w-4 h-4 text-amber-600 shrink-0 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+              </svg>
+              <span>Cancelling; waiting for the scan to stop…</span>
+            </div>
+
+            <div class="pt-1 flex items-center justify-end gap-2">
+              <button
+                id="popup-cancel-btn"
+                type="button"
+                onclick="requestScanCancellation('button')"
+                class="px-4 py-2 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-300 disabled:opacity-45 disabled:pointer-events-none transition cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Seeded files anchored naturally under drive roots (C:\, D:\)
+    const INITIAL_FILES = [
+      {
+        id: 'f1',
+        name: '1.png',
+        type: 'Image (PNG)',
+        category: 'Image',
+        drive: 'C:\\',
+        folderPath: 'C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\documents\\Screenshots',
+        modified: '2026-10-09 22:32',
+        size: '1.6 MB',
+      },
+      {
+        id: 'f2',
+        name: '2.png',
+        type: 'Image (PNG)',
+        category: 'Image',
+        drive: 'C:\\',
+        folderPath: 'C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\documents\\Screenshots',
+        modified: '2026-10-09 22:32',
+        size: '1.1 MB',
+      },
+      {
+        id: 'f3',
+        name: '3.png',
+        type: 'Image (PNG)',
+        category: 'Image',
+        drive: 'C:\\',
+        folderPath: 'C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\documents\\Screenshots',
+        modified: '2026-10-09 22:32',
+        size: '1010.0 KB',
+      },
+      {
+        id: 'f4',
+        name: '4.png',
+        type: 'Image (PNG)',
+        category: 'Image',
+        drive: 'C:\\',
+        folderPath: 'C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\documents\\Screenshots',
+        modified: '2026-10-09 22:32',
+        size: '1.9 MB',
+      },
+      {
+        id: 'f5',
+        name: 'linux_capture.png',
+        type: 'Image (PNG)',
+        category: 'Image',
+        drive: 'C:\\',
+        folderPath: 'C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\documents\\Screenshots\\Linux',
+        modified: '2026-10-09 22:35',
+        size: '2.4 MB',
+      },
+      {
+        id: 'f6',
+        name: 'archive_clip.mp4',
+        type: 'Video (MP4)',
+        category: 'Video',
+        drive: 'D:\\',
+        folderPath: 'D:\\MediaVault\\2026',
+        modified: '2026-10-11 19:05',
+        size: '48.2 MB',
+      },
+    ];
+
+    // Additional folders that merge cleanly under existing C:\ ancestors when scanned
+    const MERGEABLE_SCAN_PACKS = {
+      'C:\\Users\\HP\\Pictures': [
+        {
+          id: 'pic-1',
+          name: 'autumn_walk.jpg',
+          type: 'Image (JPG)',
+          category: 'Image',
+          drive: 'C:\\',
+          folderPath: 'C:\\Users\\HP\\Pictures\\2026',
+          modified: '2026-10-12 17:10',
+          size: '3.4 MB',
+        },
+        {
+          id: 'pic-2',
+          name: 'desk_setup.png',
+          type: 'Image (PNG)',
+          category: 'Image',
+          drive: 'C:\\',
+          folderPath: 'C:\\Users\\HP\\Pictures\\2026',
+          modified: '2026-10-12 17:14',
+          size: '2.1 MB',
+        },
+      ],
+      'C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\saves': [
+        {
+          id: 'sav-1',
+          name: 'slot01_checkpoint.bin',
+          type: 'Archive (BIN)',
+          category: 'Archive',
+          drive: 'C:\\',
+          folderPath: 'C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\saves',
+          modified: '2026-10-13 21:40',
+          size: '512.0 KB',
+        },
+      ],
+    };
+
+    const state = {
+      width: 1280,
+      mode: 'Media',
+      privilege: 'Administrator',
+      search: '',
+      typeFilter: 'All',
+      driveFilter: 'All',
+      monthYear: '2026',
+      monthMm: '10',
+      viewMode: 'Folder Tree',
+      files: INITIAL_FILES.map((f) => ({ ...f })),
+      expandedFolders: new Set([
+        'C:\\',
+        'C:\\Users',
+        'C:\\Users\\HP',
+        'C:\\Users\\HP\\OneDrive',
+        'C:\\Users\\HP\\OneDrive\\Desktop',
+        'C:\\Users\\HP\\OneDrive\\Desktop\\Games',
+        'C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4',
+        'C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\documents',
+        'C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\documents\\Screenshots',
+      ]),
+      selectedId: 'f1',
+      selectedItem: null,
+      page: 1,
+      pageSize: 12,
+      scanTarget: {
+        label: 'All available drives',
+        scopes: ['C:\\', 'D:\\'],
+        valid: true,
+      },
+      pendingConfirmation: null,
+      menuOpen: false,
+      pickerOpen: false,
+      statusMessage: 'Anchored at drive root C:\\ with shared ancestor folders. Scan another folder on C:\\ to see natural merging.',
+      statusIsError: false,
+      scan: {
+        active: false,
+        cancelling: false,
+        targetLabel: '',
+        scopes: [],
+        count: 0,
+        currentPath: '',
+        timerId: null,
+        finishTimerId: null,
+      },
+    };
+
+    function truncateMiddle(str, maxLen = 28) {
+      if (!str || str.length <= maxLen) return str || '';
+      const keep = Math.max(6, Math.floor((maxLen - 1) / 2));
+      return `${str.slice(0, keep)}…${str.slice(-keep)}`;
+    }
+
+    function splitPathSegments(fullPath) {
+      const normalized = fullPath.replace(/\//g, '\\').trim();
+      const driveMatch = normalized.match(/^([A-Za-z]:\\)(.*)$/);
+      if (!driveMatch) return [normalized];
+      const root = driveMatch[1].toUpperCase();
+      const rest = driveMatch[2].split('\\').filter(Boolean);
+      const segments = [root];
+      let acc = root;
+      for (const part of rest) {
+        acc = acc.endsWith('\\') ? `${acc}${part}` : `${acc}\\${part}`;
+        segments.push(acc);
+      }
+      return segments;
+    }
+
+    function baseNameOf(fullPath) {
+      if (/^[A-Za-z]:\\$/.test(fullPath)) return fullPath.toUpperCase();
+      const parts = fullPath.split('\\').filter(Boolean);
+      return parts[parts.length - 1] || fullPath;
+    }
+
+    function expandAncestorsForPath(folderPath) {
+      splitPathSegments(folderPath).forEach((seg) => state.expandedFolders.add(seg));
+    }
+
+    function expandAllMergedNodes() {
+      state.files.forEach((f) => expandAncestorsForPath(f.folderPath));
+      render();
+    }
+
+    function setViewportWidth(px) {
+      state.width = px;
+      const win = document.getElementById('shiori-window');
+      win.style.width = `${px}px`;
+      document.getElementById('width-readout').textContent = `${px}px`;
+
+      document.querySelectorAll('.preset-btn').forEach((btn) => {
+        btn.classList.remove('bg-slate-900', 'text-white', 'border-slate-900');
+        btn.classList.add('bg-white', 'text-slate-700', 'border-slate-300');
+      });
+
+      const activeId = px === 1280 ? 'preset-1280' : px === 920 ? 'preset-920' : 'preset-660';
+      const activeBtn = document.getElementById(activeId);
+      if (activeBtn) {
+        activeBtn.classList.remove('bg-white', 'text-slate-700', 'border-slate-300');
+        activeBtn.classList.add('bg-slate-900', 'text-white', 'border-slate-900');
+      }
+      render();
+    }
+
+    function setMode(mode) {
+      state.mode = mode;
+      render();
+    }
+
+    function togglePrivilege() {
+      state.privilege = state.privilege === 'Administrator' ? 'Standard user' : 'Administrator';
+      setStatusNotice(
+        `Role switched to ${state.privilege}. ${
+          state.privilege === 'Standard user'
+            ? 'Starting a scan will now open Confirm scan (Full Scan (Administrator) / Standard Scan / Cancel).'
+            : 'Starting a scan will now begin immediately without confirmation.'
+        }`,
+        false
+      );
+      render();
+    }
+
+    function setViewMode(view) {
+      state.viewMode = view;
+      state.page = 1;
+      render();
+    }
+
+    function handleDriveFilterChange(drive) {
+      state.driveFilter = drive;
+      state.page = 1;
+      if (drive !== 'All') {
+        state.expandedFolders.add(drive);
+      }
+      render();
+    }
+
+    function clearAllFilters() {
+      state.search = '';
+      state.typeFilter = 'All';
+      state.driveFilter = 'All';
+      state.monthYear = '';
+      state.monthMm = '';
+      state.page = 1;
+      document.getElementById('search-input').value = '';
+      document.getElementById('type-select').value = 'All';
+      document.getElementById('drive-select').value = 'All';
+      document.getElementById('month-year').value = '';
+      document.getElementById('month-mm').value = '';
+      setStatusNotice('Cleared all filters.', false);
+      render();
+    }
+
+    function toggleScanMenu(event) {
+      event.stopPropagation();
+      state.menuOpen = !state.menuOpen;
+      render();
+    }
+
+    function openFolderPickerModal() {
+      state.menuOpen = false;
+      state.pickerOpen = true;
+      render();
+    }
+
+    function closePickerModal() {
+      state.pickerOpen = false;
+      render();
+    }
+
+    function submitTypedCustomPath() {
+      const input = document.getElementById('custom-path-input');
+      const raw = (input.value || '').trim();
+      if (!raw) {
+        setStatusNotice('Folder selection cancelled or empty; previous target preserved.', false);
+        closePickerModal();
+        return;
+      }
+      const normalized = raw.replace(/\//g, '\\');
+      const isValid = /^[A-Za-z]:\\/.test(normalized);
+      closePickerModal();
+      confirmPickedTarget(normalized, [normalized], isValid);
+    }
+
+    function confirmPickedTarget(label, scopes, isValid) {
+      state.pickerOpen = false;
+      state.scanTarget = { label, scopes, valid: isValid };
+      state.page = 1;
+
+      const driveMatch = label.match(/^([A-Za-z]:\\)/);
+      if (driveMatch && (driveMatch[1].toUpperCase() === 'C:\\' || driveMatch[1].toUpperCase() === 'D:\\')) {
+        state.driveFilter = driveMatch[1].toUpperCase();
+        document.getElementById('drive-select').value = state.driveFilter;
+      }
+
+      if (!isValid) {
+        setStatusNotice(
+          `Selected target "${label}" cannot be verified right now. Clicking Rescan will report this error without falling back to All.`,
+          true
+        );
+        render();
+        return;
+      }
+
+      // Immediately enter scan request flow right after picking
+      requestScanForTarget(label, scopes, true);
+    }
+
+    function requestScanForTarget(label, scopes, isValid) {
+      state.menuOpen = false;
+      state.scanTarget = { label, scopes, valid: isValid };
+
+      if (!isValid || !scopes || scopes.length === 0) {
+        setStatusNotice(`Cannot start scan: target "${label}" is unavailable or invalid.`, true);
+        render();
+        return;
+      }
+
+      if (state.privilege === 'Standard user') {
+        state.pendingConfirmation = { label, scopes };
+        render();
+        return;
+      }
+
+      beginActiveScan(label, scopes, 'Administrator');
+    }
+
+    function requestRescanCurrentTarget() {
+      state.menuOpen = false;
+      if (!state.scanTarget.valid || !state.scanTarget.scopes || state.scanTarget.scopes.length === 0) {
+        setStatusNotice(
+          `Rescan failed: current target "${state.scanTarget.label || 'none'}" is missing/invalid. Never silently widens to All.`,
+          true
+        );
+        render();
+        return;
+      }
+
+      if (state.privilege === 'Standard user') {
+        state.pendingConfirmation = {
+          label: state.scanTarget.label,
+          scopes: [...state.scanTarget.scopes],
+        };
+        render();
+        return;
+      }
+
+      beginActiveScan(state.scanTarget.label, state.scanTarget.scopes, 'Administrator');
+    }
+
+    function resolveConfirmScan(choice) {
+      const pending = state.pendingConfirmation;
+      state.pendingConfirmation = null;
+
+      if (!pending || choice === 'Cancel') {
+        setStatusNotice('Scan confirmation cancelled; current target and filters preserved.', false);
+        render();
+        return;
+      }
+
+      if (choice === 'Full Scan (Administrator)') {
+        state.privilege = 'Administrator';
+        beginActiveScan(pending.label, pending.scopes, 'Full Scan (Administrator)');
+        return;
+      }
+
+      beginActiveScan(pending.label, pending.scopes, 'Standard Scan');
+    }
+
+    function demoMergeSiblingFolder() {
+      confirmPickedTarget('C:\\Users\\HP\\Pictures', ['C:\\Users\\HP\\Pictures'], true);
+    }
+
+    function demoMergeNestedFolder() {
+      confirmPickedTarget(
+        'C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\saves',
+        ['C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\saves'],
+        true
+      );
+    }
+
+    function openProgressDemo() {
+      beginActiveScan(state.scanTarget.label, state.scanTarget.scopes, state.privilege);
+    }
+
+    function beginActiveScan(targetLabel, scopes, runKind) {
+      clearScanTimers();
+      state.scan.active = true;
+      state.scan.cancelling = false;
+      state.scan.targetLabel = targetLabel;
+      state.scan.scopes = [...scopes];
+      state.scan.count = 85;
+      state.scan.currentPath = scopes[0] || targetLabel;
+
+      setStatusNotice(`Scanning (${runKind}) — ${targetLabel}…`, false);
+      render();
+
+      const primaryScope = scopes[0] || 'C:\\Users\\HP';
+      const paths = [
+        primaryScope,
+        `${primaryScope}\\Media`,
+        `${primaryScope}\\Thumbnails`,
+        `${primaryScope}\\Subfolders`,
+      ];
+
+      let step = 0;
+      state.scan.timerId = setInterval(() => {
+        if (!state.scan.active) return;
+        step += 1;
+        state.scan.count += state.scan.cancelling ? 14 : 210;
+        state.scan.currentPath = paths[step % paths.length];
+        renderProgressPopup();
+      }, 280);
+
+      // Auto-complete after ~2.4s unless cancelled by user
+      state.scan.finishTimerId = setTimeout(() => {
+        if (!state.scan.active || state.scan.cancelling) return;
+        clearScanTimers();
+        mergeScannedScopeIntoIndex(scopes);
+        const finishedLabel = state.scan.targetLabel;
+        state.scan.active = false;
+        state.scan.cancelling = false;
+        setStatusNotice(
+          `Scan completed for "${finishedLabel}". Tree merged naturally under drive root while preserving existing entries.`,
+          false
+        );
+        render();
+      }, 2400);
+    }
+
+    function mergeScannedScopeIntoIndex(scopes) {
+      scopes.forEach((scope) => {
+        expandAncestorsForPath(scope);
+        const extra = MERGEABLE_SCAN_PACKS[scope];
+        if (extra) {
+          extra.forEach((item) => {
+            if (!state.files.some((existing) => existing.id === item.id)) {
+              state.files.push({ ...item });
+            }
+            expandAncestorsForPath(item.folderPath);
+          });
+        }
+      });
+    }
+
+    function requestScanCancellation(source) {
+      if (!state.scan.active || state.scan.cancelling) return;
+      state.scan.cancelling = true;
+      if (state.scan.finishTimerId) {
+        clearTimeout(state.scan.finishTimerId);
+        state.scan.finishTimerId = null;
+      }
+
+      setStatusNotice(
+        `Cancelling; waiting for the scan to stop… (${source === 'close' ? 'popup ×' : 'Cancel button'})`,
+        false
+      );
+      renderProgressPopup();
+      renderStatus();
+
+      // Worker reaches terminal Cancelled event after brief stop delay
+      state.scan.finishTimerId = setTimeout(() => {
+        clearScanTimers();
+        const stoppedTarget = state.scan.targetLabel;
+        state.scan.active = false;
+        state.scan.cancelling = false;
+        setStatusNotice(
+          `Scan cancelled for "${stoppedTarget}". Staged updates discarded; existing index preserved.`,
+          false
+        );
+        render();
+      }, 1350);
+    }
+
+    function clearScanTimers() {
+      if (state.scan.timerId) {
+        clearInterval(state.scan.timerId);
+        state.scan.timerId = null;
+      }
+      if (state.scan.finishTimerId) {
+        clearTimeout(state.scan.finishTimerId);
+        state.scan.finishTimerId = null;
+      }
+    }
+
+    function getFilteredFiles() {
+      const q = state.search.trim().toLowerCase();
+      return state.files.filter((item) => {
+        if (state.driveFilter !== 'All' && item.drive !== state.driveFilter) return false;
+        if (state.typeFilter !== 'All' && item.category !== state.typeFilter) return false;
+        if (state.monthYear && !item.modified.startsWith(state.monthYear)) return false;
+        if (state.monthMm && item.modified.slice(5, 7) !== state.monthMm.padStart(2, '0')) return false;
+        if (q) {
+          const hay = `${item.name} ${item.type} ${item.folderPath}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    function buildDriveRootedTree(files) {
+      // Build intermediate ancestor folder nodes from drive root (e.g. C:\ -> Users -> HP -> ...)
+      const folderMap = new Map();
+
+      function ensureFolder(folderPath) {
+        if (folderMap.has(folderPath)) return folderMap.get(folderPath);
+        const segs = splitPathSegments(folderPath);
+        let parentPath = null;
+        for (let i = 0; i < segs.length; i++) {
+          const curPath = segs[i];
+          if (!folderMap.has(curPath)) {
+            folderMap.set(curPath, {
+              kind: 'folder',
+              id: `dir:${curPath}`,
+              path: curPath,
+              name: baseNameOf(curPath),
+              parentPath,
+              depth: i,
+              childrenFolders: [],
+              files: [],
+            });
+            if (parentPath && folderMap.has(parentPath)) {
+              const parentNode = folderMap.get(parentPath);
+              if (!parentNode.childrenFolders.some((c) => c.path === curPath)) {
+                parentNode.childrenFolders.push(folderMap.get(curPath));
+              }
+            }
+          }
+          parentPath = curPath;
+        }
+        return folderMap.get(folderPath);
+      }
+
+      files.forEach((file) => {
+        const dirNode = ensureFolder(file.folderPath);
+        dirNode.files.push(file);
+      });
+
+      const roots = Array.from(folderMap.values())
+        .filter((n) => n.parentPath === null)
+        .sort((a, b) => a.path.localeCompare(b.path));
+
+      const flatRows = [];
+
+      function walk(node) {
+        const isExpanded = state.expandedFolders.has(node.path);
+        const subtreeFileCount = countSubtreeFiles(node);
+        flatRows.push({
+          kind: 'folder',
+          id: node.id,
+          path: node.path,
+          name: node.name,
+          depth: node.depth,
+          expanded: isExpanded,
+          fileCount: subtreeFileCount,
+          typeLabel: 'Folder',
+          sizeLabel: `${subtreeFileCount} item(s)`,
+          modifiedLabel: '—',
+        });
+
+        if (!isExpanded) return;
+
+        node.childrenFolders
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .forEach((child) => walk(child));
+
+        node.files
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .forEach((file) => {
+            flatRows.push({
+              kind: 'file',
+              id: file.id,
+              path: file.folderPath,
+              fullFilePath: `${file.folderPath}\\${file.name}`,
+              name: file.name,
+              depth: node.depth + 1,
+              typeLabel: file.type,
+              sizeLabel: file.size,
+              modifiedLabel: file.modified,
+              rawFile: file,
+            });
+          });
+      }
+
+      roots.forEach(walk);
+      return flatRows;
+    }
+
+    function countSubtreeFiles(node) {
+      let total = node.files.length;
+      node.childrenFolders.forEach((child) => {
+        total += countSubtreeFiles(child);
+      });
+      return total;
+    }
+
+    function toggleFolderExpand(folderPath, event) {
+      event.stopPropagation();
+      if (state.expandedFolders.has(folderPath)) {
+        state.expandedFolders.delete(folderPath);
+      } else {
+        state.expandedFolders.add(folderPath);
+      }
+      render();
+    }
+
+    function runResultAction(actionName) {
+      if (!state.selectedItem) {
+        setStatusNotice(`Select a folder or file first before clicking "${actionName}".`, true);
+        render();
+        return;
+      }
+
+      if (actionName === 'Rescan selected folder') {
+        const targetFolder = state.selectedItem.kind === 'folder' ? state.selectedItem.path : state.selectedItem.path;
+        requestScanForTarget(targetFolder, [targetFolder], true);
+        return;
+      }
+
+      const targetPath = state.selectedItem.fullFilePath || state.selectedItem.path;
+      setStatusNotice(`${actionName}: ${targetPath}`, false);
+      render();
+    }
+
+    function changePage(delta) {
+      const totalItems = getDisplayRows().length;
+      const totalPages = Math.max(1, Math.ceil(totalItems / state.pageSize));
+      state.page = Math.min(totalPages, Math.max(1, state.page + delta));
+      render();
+    }
+
+    function getDisplayRows() {
+      const filtered = getFilteredFiles();
+      if (state.viewMode === 'Folder Tree') {
+        return buildDriveRootedTree(filtered);
+      }
+      return filtered.map((file) => ({
+        kind: 'file',
+        id: file.id,
+        path: file.folderPath,
+        fullFilePath: `${file.folderPath}\\${file.name}`,
+        name: file.name,
+        depth: 0,
+        typeLabel: file.type,
+        sizeLabel: file.size,
+        modifiedLabel: file.modified,
+        rawFile: file,
+      }));
+    }
+
+    function setStatusNotice(message, isError) {
+      state.statusMessage = message;
+      state.statusIsError = isError;
+    }
+
+    function renderStatus() {
+      const banner = document.getElementById('status-banner');
+      const dot = document.getElementById('status-dot');
+      const msg = document.getElementById('status-message');
+      msg.textContent = state.statusMessage;
+      msg.title = state.statusMessage;
+
+      if (state.statusIsError) {
+        banner.className = 'flex items-center justify-between gap-3 px-3.5 py-2 rounded-lg border text-xs bg-rose-50/95 border-rose-200 text-rose-800';
+        dot.className = 'w-2 h-2 rounded-full bg-rose-500 shrink-0';
+      } else if (state.scan.active) {
+        banner.className = 'flex items-center justify-between gap-3 px-3.5 py-2 rounded-lg border text-xs bg-sky-50/95 border-sky-200 text-sky-900';
+        dot.className = 'w-2 h-2 rounded-full bg-sky-500 animate-ping shrink-0';
+      } else {
+        banner.className = 'flex items-center justify-between gap-3 px-3.5 py-2 rounded-lg border text-xs bg-white border-slate-200 text-slate-700';
+        dot.className = 'w-2 h-2 rounded-full bg-emerald-500 shrink-0';
+      }
+    }
+
+    function renderProgressPopup() {
+      const backdrop = document.getElementById('progress-modal-backdrop');
+      if (!state.scan.active) {
+        backdrop.classList.add('hidden');
+        return;
+      }
+
+      backdrop.classList.remove('hidden');
+      document.getElementById('popup-mode').textContent = state.mode;
+      const targetEl = document.getElementById('popup-target');
+      targetEl.textContent = state.scan.targetLabel;
+      targetEl.title = state.scan.targetLabel;
+
+      document.getElementById('popup-scanned-count').textContent = state.scan.count.toLocaleString();
+      const pathEl = document.getElementById('popup-current-path');
+      pathEl.textContent = state.scan.currentPath || '—';
+      pathEl.title = state.scan.currentPath || '';
+
+      const cancelBtn = document.getElementById('popup-cancel-btn');
+      const closeBtn = document.getElementById('popup-close-btn');
+      const cancellingBanner = document.getElementById('popup-cancelling-banner');
+      const statusText = document.getElementById('popup-status-text');
+      const bar = document.getElementById('popup-indeterminate-bar');
+
+      if (state.scan.cancelling) {
+        cancelBtn.disabled = true;
+        closeBtn.disabled = true;
+        cancellingBanner.classList.remove('hidden');
+        cancellingBanner.classList.add('flex');
+        statusText.textContent = 'Cancelling; waiting for the scan to stop…';
+        bar.classList.add('paused');
+      } else {
+        cancelBtn.disabled = false;
+        closeBtn.disabled = false;
+        cancellingBanner.classList.add('hidden');
+        cancellingBanner.classList.remove('flex');
+        statusText.textContent = 'Scanning files and directories…';
+        bar.classList.remove('paused');
+      }
+    }
+
+    function render() {
+      // Mode toggle
+      const mediaBtn = document.getElementById('mode-media');
+      const docsBtn = document.getElementById('mode-docs');
+      if (state.mode === 'Media') {
+        mediaBtn.className = 'px-3 py-1 text-xs font-semibold rounded-md bg-sky-600 text-white shadow-2xs transition cursor-pointer';
+        docsBtn.className = 'px-3 py-1 text-xs font-medium rounded-md text-slate-600 hover:text-slate-900 transition cursor-pointer';
+      } else {
+        docsBtn.className = 'px-3 py-1 text-xs font-semibold rounded-md bg-sky-600 text-white shadow-2xs transition cursor-pointer';
+        mediaBtn.className = 'px-3 py-1 text-xs font-medium rounded-md text-slate-600 hover:text-slate-900 transition cursor-pointer';
+      }
+
+      // Privilege badge
+      const privBadge = document.getElementById('privilege-badge');
+      const privDot = document.getElementById('privilege-dot');
+      const privText = document.getElementById('privilege-text');
+      const privToggleLabel = document.getElementById('priv-toggle-label');
+      privText.textContent = state.privilege;
+      privToggleLabel.textContent = state.privilege;
+
+      if (state.privilege === 'Administrator') {
+        privBadge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border bg-emerald-50 text-emerald-700 border-emerald-200 shrink-0 transition';
+        privDot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500';
+      } else {
+        privBadge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border bg-slate-100 text-slate-600 border-slate-200 shrink-0 transition';
+        privDot.className = 'w-1.5 h-1.5 rounded-full bg-slate-400';
+      }
+
+      // Header & toolbar target labels
+      const headerTarget = document.getElementById('header-target-summary');
+      headerTarget.textContent = truncateMiddle(state.scanTarget.label, 34);
+      headerTarget.title = state.scanTarget.label;
+
+      const chipTarget = document.getElementById('toolbar-target-chip');
+      chipTarget.textContent = truncateMiddle(state.scanTarget.label, 22);
+      chipTarget.title = state.scanTarget.label;
+
+      // Scan menu visibility
+      document.getElementById('scan-dropdown-menu').classList.toggle('hidden', !state.menuOpen);
+
+      // View mode buttons
+      const treeBtn = document.getElementById('view-tree');
+      const listBtn = document.getElementById('view-list');
+      if (state.viewMode === 'Folder Tree') {
+        treeBtn.className = 'px-2.5 py-1 text-xs font-semibold rounded-md bg-white text-slate-900 shadow-2xs transition cursor-pointer';
+        listBtn.className = 'px-2.5 py-1 text-xs font-medium rounded-md text-slate-600 hover:text-slate-900 transition cursor-pointer';
+      } else {
+        listBtn.className = 'px-2.5 py-1 text-xs font-semibold rounded-md bg-white text-slate-900 shadow-2xs transition cursor-pointer';
+        treeBtn.className = 'px-2.5 py-1 text-xs font-medium rounded-md text-slate-600 hover:text-slate-900 transition cursor-pointer';
+      }
+      document.getElementById('view-mode-caption').textContent = state.viewMode;
+
+      // Result actions enabled state
+      const hasSelection = Boolean(state.selectedItem);
+      ['action-open', 'action-open-with', 'action-open-folder', 'action-rescan-folder'].forEach((id) => {
+        const btn = document.getElementById(id);
+        btn.className = hasSelection
+          ? 'px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 transition cursor-pointer'
+          : 'px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-200 bg-slate-100/80 text-slate-400 hover:text-slate-600 transition cursor-pointer';
+      });
+
+      // Responsive column visibility based on simulated window width
+      const showSize = state.width >= 820;
+      const showModified = state.width >= 960;
+      const showType = state.width >= 740;
+      const showFolderInList = state.width >= 780;
+
+      const thead = document.getElementById('results-thead');
+      if (state.viewMode === 'Folder Tree') {
+        thead.innerHTML = `
+          <tr>
+            <th class="py-2 px-3.5">Name</th>
+            ${showSize ? '<th class="py-2 px-3 w-28">Size</th>' : ''}
+            ${showModified ? '<th class="py-2 px-3 w-36">Modified</th>' : ''}
+            ${showType ? '<th class="py-2 px-3.5 w-32">Type</th>' : ''}
+          </tr>
+        `;
+      } else {
+        thead.innerHTML = `
+          <tr>
+            <th class="py-2 px-3.5">Name</th>
+            ${showFolderInList ? '<th class="py-2 px-3">Folder</th>' : ''}
+            ${showSize ? '<th class="py-2 px-3 w-28">Size</th>' : ''}
+            ${showModified ? '<th class="py-2 px-3 w-36">Modified</th>' : ''}
+            ${showType ? '<th class="py-2 px-3.5 w-32">Type</th>' : ''}
+          </tr>
+        `;
+      }
+
+      const rows = getDisplayRows();
+      const totalPages = Math.max(1, Math.ceil(rows.length / state.pageSize));
+      state.page = Math.min(state.page, totalPages);
+      const startIdx = (state.page - 1) * state.pageSize;
+      const pageRows = rows.slice(startIdx, startIdx + state.pageSize);
+
+      if (!state.selectedItem && pageRows.length > 0) {
+        const firstFile = pageRows.find((r) => r.kind === 'file') || pageRows[0];
+        state.selectedItem = firstFile;
+        state.selectedId = firstFile.id;
+      }
+
+      document.getElementById('page-summary').textContent = `page ${state.page} of ${totalPages}`;
+      document.getElementById('page-prev').disabled = state.page <= 1;
+      document.getElementById('page-next').disabled = state.page >= totalPages;
+      document.getElementById('result-count-pill').textContent = `${getFilteredFiles().length} indexed file(s)`;
+
+      const tbody = document.getElementById('results-tbody');
+      tbody.innerHTML = '';
+
+      if (pageRows.length === 0) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="5" class="py-8 px-4 text-center text-xs text-slate-500">
+              No matching entries for the current filter. Try clearing filters or scanning a folder.
+            </td>
+          </tr>
+        `;
+      } else {
+        pageRows.forEach((row) => {
+          const isSelected = state.selectedId === row.id;
+          const tr = document.createElement('tr');
+          tr.onclick = () => {
+            state.selectedId = row.id;
+            state.selectedItem = row;
+            render();
+          };
+          tr.className = `transition cursor-pointer ${
+            isSelected ? 'bg-sky-100/75 text-slate-900' : 'hover:bg-slate-50 text-slate-800'
+          }`;
+
+          const fullHoverPath = row.fullFilePath || row.path;
+          const indentPx = state.viewMode === 'Folder Tree' ? Math.min(row.depth * 18, 126) : 0;
+
+          let nameCellHtml = '';
+          if (row.kind === 'folder') {
+            const caret = row.expanded ? '▾' : '▸';
+            nameCellHtml = `
+              <td class="py-2 px-3.5 max-w-[340px]" title="${fullHoverPath}">
+                <div class="flex items-center gap-1.5 min-w-0" style="padding-left: ${indentPx}px;">
+                  <button
+                    type="button"
+                    onclick="toggleFolderExpand('${row.path.replace(/\\/g, '\\\\')}', event)"
+                    class="w-4 h-4 rounded inline-flex items-center justify-center text-[11px] text-slate-500 hover:bg-slate-200/80 shrink-0 cursor-pointer"
+                    aria-label="Toggle folder"
+                  >${caret}</button>
+                  <span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200/80 font-mono text-[11px] font-semibold text-slate-900 truncate">${row.name}</span>
+                </div>
+              </td>
+            `;
+          } else {
+            nameCellHtml = `
+              <td class="py-2 px-3.5 max-w-[300px]" title="${fullHoverPath}">
+                <div class="flex items-center gap-1.5 min-w-0" style="padding-left: ${indentPx + (state.viewMode === 'Folder Tree' ? 18 : 0)}px;">
+                  <span class="w-1.5 h-1.5 rounded-full bg-sky-500 shrink-0"></span>
+                  <span class="font-medium text-slate-900 truncate">${row.name}</span>
+                </div>
+              </td>
+            `;
+          }
+
+          const folderCellHtml =
+            state.viewMode === 'Flat List' && showFolderInList
+              ? `<td class="py-2 px-3 text-slate-500 font-mono text-[11px] max-w-[240px] truncate" title="${row.path}">${row.path}</td>`
+              : '';
+
+          const sizeCellHtml = showSize
+            ? `<td class="py-2 px-3 text-slate-500 tabular-nums whitespace-nowrap">${row.sizeLabel}</td>`
+            : '';
+
+          const modCellHtml = showModified
+            ? `<td class="py-2 px-3 text-slate-500 tabular-nums whitespace-nowrap">${row.modifiedLabel}</td>`
+            : '';
+
+          const typeCellHtml = showType
+            ? `<td class="py-2 px-3.5 text-slate-600 whitespace-nowrap">${row.typeLabel}</td>`
+            : '';
+
+          tr.innerHTML = `${nameCellHtml}${folderCellHtml}${sizeCellHtml}${modCellHtml}${typeCellHtml}`;
+          tbody.appendChild(tr);
+        });
+      }
+
+      // Picker modal toggle
+      document.getElementById('picker-modal-backdrop').classList.toggle('hidden', !state.pickerOpen);
+
+      // Confirm scan modal toggle (Standard user only)
+      const confirmBackdrop = document.getElementById('confirm-modal-backdrop');
+      if (state.pendingConfirmation && state.privilege === 'Standard user') {
+        confirmBackdrop.classList.remove('hidden');
+        document.getElementById('confirm-target-box').textContent = state.pendingConfirmation.label;
+      } else {
+        state.pendingConfirmation = null;
+        confirmBackdrop.classList.add('hidden');
+      }
+
+      renderStatus();
+      renderProgressPopup();
+    }
+
+    document.addEventListener('click', (e) => {
+      if (state.menuOpen && !e.target.closest('#scan-action-group')) {
+        state.menuOpen = false;
+        render();
+      }
+    });
+
+    setViewportWidth(1280);
+    render();
+  </script>
+</body>
+</html>

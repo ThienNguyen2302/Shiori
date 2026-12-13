@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2021, egui/eframe 0.31.1, Cargo, existing `ScanRequest`/`ScanEvent` worker and SQLite index.
 
-**Spec:** [`docs/superpowers/specs/2026-12-09-scan-flow-ux-design.md`](../specs/2026-12-09-scan-flow-ux-design.md) and its base [`docs/superpowers/specs/2026-12-04-rustyfiles-shiori-integration-design.md`](../specs/2026-12-04-rustyfiles-shiori-integration-design.md).
+**Spec:** [`docs/superpowers/specs/2026-12-09-scan-flow-ux-design.md`](../specs/2026-12-09-scan-flow-ux-design.md) and its base [`docs/superpowers/specs/2026-12-04-rustyfiles-shiori-integration-design.md`](../specs/2026-12-04-rustyfiles-shiori-integration-design.md). Drive-rooted Folder Tree merging and auto-expansion are covered separately in [`docs/superpowers/plans/2026-12-13-drive-rooted-folder-tree.md`](./2026-12-13-drive-rooted-folder-tree.md).
 
 ## Global Constraints
 
@@ -23,6 +23,8 @@
 - Keep the one-shot `runas` handoff, same Windows-user identity and consent checks, exact native mode/scopes, and no top-bar Relaunch control.
 - Custom scans reconcile only verified portions of the requested target and active mode; preserve all out-of-scope and unverified entries.
 - Keep missing-file notice, verified direct-parent refresh, verified cross-mode missing-subtree cleanup, and the rule that original files are never deleted.
+- The **Type** filter lists only categories the scanner indexes: Media = All/Image/Video; Docs = All/Document.
+- The result action toolbar wraps or scrolls at narrow widths so no button label is clipped.
 - Keep the UI in `horizontal_wrapped` and scrollable at narrow widths; do not add dependencies or restructure unrelated application modules.
 - Do not stage or commit changes; staging/commit permission was denied.
 
@@ -415,16 +417,56 @@ Expected: the popup state follows the worker, the same progress details are avai
 
 ---
 
-### Task 3: Responsive polish, README, and complete verification
+### Task 3: Mode-dependent Type options
 
 **Files:**
-- Modify: `src/ui.rs` (wrapped control sizing, responsive tree/list rendering, and confirmation popup spacing)
-- Modify: `README.md` (first launch/scans, Using Shiori actions, and Administrator mode)
+- Modify: `src/ui.rs` (derive the Type filter options from `Mode`, with reducer tests)
+
+**Interfaces:**
+- Consumes: `Mode` and the existing Type filter state.
+- Produces: a Type option list that matches the categories the scanner indexes for the active mode.
+
+- [ ] **Step 1: Add a failing Type-options test**
+
+In `src/ui.rs`, add `type_options_follow_active_mode`: Media offers All/Image/Video; Docs offers All/Document, and neither mode lists Audio or Archive.
+
+- [ ] **Step 2: Run the test and confirm it fails**
+
+Run:
+
+```powershell
+cargo test --lib ui::tests::type_options_follow_active_mode
+```
+
+Expected: the test fails until the options are derived from the mode.
+
+- [ ] **Step 3: Implement mode-derived Type options**
+
+Derive the **Type** dropdown options from `Mode` (`src/ui.rs:1853–1854` already maps Media to Image/Video and Docs to Document). Do not add Audio or Archive, which the scanner does not index.
+
+- [ ] **Step 4: Run the UI tests**
+
+Run:
+
+```powershell
+cargo test --lib ui::tests
+```
+
+Expected: the Type-option test passes, and no existing test regresses.
+
+---
+
+### Task 4: Responsive polish, README, and complete verification
+
+**Files:**
+- Modify: `src/ui.rs` (wrapped control sizing, responsive tree/list rendering, result toolbar wrapping, and confirmation popup spacing)
+- Modify: `README.md` (first launch/scans, Using Shiori actions, Folder Tree, and Administrator mode)
 - Modify: `docs/superpowers/specs/2026-12-09-scan-flow-ux-design.md` and `docs/superpowers/specs/2026-12-04-rustyfiles-shiori-integration-design.md` to record exact-target Rescan behavior when its custom path is no longer verifiable
 
 **Interfaces:**
-- Consumes: Task 1's menu/direct actions and Task 2's worker-bound progress popup.
-- Produces: a width-bounded custom target label; adjacent Scan/Rescan controls; compact, truncating tree/list rows and reachable file actions at narrow widths; user documentation matching the shipped interaction.
+- Consumes: Task 1's menu/direct actions, Task 2's worker-bound progress popup, and Task 3's Type options.
+- Produces: a width-bounded custom target label; adjacent Scan/Rescan controls; a result toolbar that wraps or scrolls; compact, truncating tree/list rows and reachable file actions at narrow widths; user documentation matching the shipped interaction.
+
 
 - [ ] **Step 1: Space and align the confirmation popup**
 
@@ -456,7 +498,7 @@ cargo fmt --check
 cargo test --lib ui::tests
 ```
 
-Expected: formatting passes and all reducer/UI tests pass.
+Expected: formatting passes, and the Type-option and reducer/UI tests all pass.
 
 - [ ] **Step 5: Run lint, full tests, and release build**
 
@@ -479,7 +521,8 @@ On Windows, verify:
 3. Standard Scan, already-elevated scan, and a valid same-user elevated handoff each show the popup with correct mode/target/count/path.
 4. Clicking **Cancel** and the popup X both show a cancelling state, keep the popup open while the worker is stopping, and close only after the terminal event; cancelled scans preserve the previous index.
 5. Scan completion, worker failure, and picker/UAC cancellation leave accurate status; a different Windows account never starts the handed-off scan.
-6. At normal and narrow widths, filters, Scan dropdown, and Rescan remain grouped; the target label truncates with the full path on hover; Flat List hides Modified/Type/Size progressively; tree names remain readable; long file/folder labels truncate with full-path hover; result actions and pagination remain reachable; and the confirmation popup has comfortable spacing.
+6. At normal and narrow widths, filters, Scan dropdown, and Rescan remain grouped; the target label truncates with the full path on hover; Flat List hides Modified/Type/Size progressively; tree names remain readable; long file/folder labels truncate with full-path hover; the result action toolbar wraps or scrolls without clipping; pagination remains reachable; and the confirmation popup has comfortable spacing.
 7. Open a deleted indexed file and confirm the missing-file notice and existing verified index/tree cleanup; confirm inaccessible locations remain indexed and reported.
+8. Confirm the Type dropdown shows All/Image/Video in Media and All/Document in Docs.
 
 Expected: every action remains reachable without clipping/overlap, and only successful scans or verified repairs alter the index.
