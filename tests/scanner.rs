@@ -868,7 +868,10 @@ fn missing_custom_root_warns_and_preserves_indexed_entries() {
     assert!(result.unverified_paths.contains(&root));
     assert!(!result.warnings.is_empty());
     index.reconcile(result).unwrap();
-    assert_eq!(index_paths(&index, Mode::Media), vec![root.join("keep.jpg")]);
+    assert_eq!(
+        index_paths(&index, Mode::Media),
+        vec![root.join("keep.jpg")]
+    );
 }
 
 #[test]
