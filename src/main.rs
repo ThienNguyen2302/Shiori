@@ -43,7 +43,8 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Shiori",
         eframe::NativeOptions::default(),
-        Box::new(move |_creation_context| {
+        Box::new(move |creation_context| {
+            shiori::theme::apply(&creation_context.egui_ctx);
             Ok(Box::new(shiori::ui::App::new(startup, admin_status)))
         }),
     )

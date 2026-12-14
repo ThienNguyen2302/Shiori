@@ -52,15 +52,15 @@ Extension matching is case-insensitive.
 
 Before the first scan, Shiori asks for local-only indexing consent and confirms
 the first-run drive selection. These choices are saved only after you confirm.
-The scan target controls the actual scan scope. The **Scan** menu offers **All
-available drives**, which scans every currently available drive root immediately,
-and **Choose a folder/drive…**, which opens the picker and starts the scan flow
-after a successful selection. Cancelling the picker changes nothing. The chosen
-target is saved for later scans, and its drive/folder filters and page are reset.
+The scan target controls the actual scan scope. Use the single **Scan ▾** menu
+to rescan the current custom target, scan **All available drives**, or choose
+**Choose a folder/drive…**. The picker opens a native Windows folder/drive
+selection; cancelling it changes nothing. The chosen target is saved for later
+scans, and its drive/folder filters and page are reset.
 
-Scans are explicit and apply to the active mode only. **Rescan** repeats the
-exact current target and never widens it to All. If a saved custom target is
-invalid, missing, or cannot be verified, Shiori reports that, preserves
+Scans are explicit and apply to the active mode only. **Rescan current target**
+repeats the exact custom target and never widens it to All. If a saved custom
+target is invalid, missing, or cannot be verified, Shiori reports that, preserves
 unverified entries, and does not fall back to scanning All. A scan recursively
 scans its target and merges results into the shared index. A custom scan updates
 only verified locations inside its target and mode; entries outside the target
@@ -156,7 +156,7 @@ wrap the controls instead of hiding their actions.
 
 Available actions include:
 
-- Use the **Scan** menu for **All available drives** or **Choose a folder/drive…**, then **Rescan** the current target
+- Use **Scan ▾** to rescan the current target, scan all available drives, or choose a folder/drive
 - Cancel an active scan from the progress popup
 - Rescan a selected folder from the result actions
 - Search and category, drive, parent-folder, and modified-month filters

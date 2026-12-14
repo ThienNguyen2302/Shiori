@@ -6,6 +6,8 @@ pub mod index;
 pub mod paths;
 pub mod picker;
 pub mod repair;
+pub mod scan_menu;
 pub mod scan_target;
 pub mod scanner;
+pub mod theme;
 pub mod ui;

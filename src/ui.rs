@@ -13,16 +13,18 @@ use crate::format::{format_modified, format_size};
 use crate::index::{FolderSummary, Index, QueryFilter, QueryPage};
 use crate::paths::{available_drive_roots, drive_root, path_key};
 use crate::repair::{spawn_repair, RepairAction, RepairOutcome, RepairRequest};
+use crate::scan_menu::{self, ScanMenuAction, ScanMenuItem};
 use crate::scan_target::{scan_request, ScanTarget};
 use crate::scanner::{
     spawn_scan_and_reconcile, Category, Entry, Mode, ScanEvent, ScanRequest, ScanScope,
 };
+use crate::theme;
 
 const PAGE_SIZE: u32 = 100;
 const MAX_MESSAGES_PER_FRAME: usize = 256;
 const MAX_VISIBLE_WARNINGS: usize = 24;
 const TREE_INDENT: f32 = 16.0;
-const ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(190, 45, 45);
+const ERROR_COLOR: egui::Color32 = theme::ERROR;
 const CONSENT_COPY: &str = "Shiori indexes file metadata locally on this device only. \
 It never uploads files or index data. It does not move, modify, copy, or delete your \
 original files; indexed originals remain unchanged.";
@@ -2015,7 +2017,7 @@ fn draw_setup(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<App
 }
 
 fn draw_main(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<ApplicationAction>) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         let control_height = (ui.available_height() * 0.42)
             .clamp(56.0, 210.0)
@@ -2032,7 +2034,9 @@ fn draw_main(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<Appl
     ui.add_space(4.0);
     draw_results_toolbar(ui, state, actions);
     ui.separator();
-    draw_results(ui, state, actions);
+    theme::card_frame().show(ui, |ui| {
+        draw_results(ui, state, actions);
+    });
 }
 
 fn draw_scan_filter_bar(
@@ -2176,48 +2180,64 @@ fn draw_scan_filter_bar(
         }
 
         ui.separator();
-        ui.horizontal(|ui| {
-            let target_controls_enabled = !state.scan_controls_disabled();
-            ui.add_enabled_ui(target_controls_enabled, |ui| {
-                ui.menu_button("Scan", |ui| {
-                    if ui.button("All available drives").clicked() {
-                        actions.push(ApplicationAction::ChooseAll);
-                        ui.close_menu();
-                    }
-                    if ui.button("Choose a folder/drive…").clicked() {
-                        actions.push(ApplicationAction::RequestCustomPicker);
-                        ui.close_menu();
-                    }
-                });
-            });
-
+        ui.horizontal_wrapped(|ui| {
             let target_label = match &state.scan_target {
                 ScanTarget::All => "All available drives".to_owned(),
                 ScanTarget::Custom(path) => path.display().to_string(),
             };
+
             ui.add_sized(
                 [150.0, ui.spacing().interact_size.y],
                 egui::Label::new(target_label.clone()).truncate(),
             )
-            .on_hover_text(target_label);
+            .on_hover_text(target_label.clone());
 
-            if ui
-                .add_enabled(
-                    !state.scan_controls_disabled()
-                        && match &state.scan_target {
-                            ScanTarget::All => !state.available_drives.is_empty(),
-                            ScanTarget::Custom(_) => true,
-                        },
-                    egui::Button::new("Rescan"),
-                )
-                .clicked()
-            {
-                actions.push(ApplicationAction::RequestFullRescan);
-            }
+            theme::primary_scope(ui, |ui| {
+                let items = scan_menu::scan_menu_items(
+                    &state.scan_target,
+                    state.scan_controls_disabled(),
+                );
+                ui.add_enabled_ui(!state.scan_controls_disabled(), |ui| {
+                    ui.menu_button("Scan ▾", |ui| {
+                        ui.set_min_width(280.0);
+                        for item in &items {
+                            if draw_scan_menu_item(ui, item) {
+                                actions.push(scan_menu_action(item.action));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
+            });
         });
     });
     if let Some(error) = &state.month_filter_error {
         ui.colored_label(ERROR_COLOR, error.as_str());
+    }
+}
+
+fn draw_scan_menu_item(ui: &mut egui::Ui, item: &ScanMenuItem) -> bool {
+    let text = match &item.hint {
+        Some(hint) => format!("{}\n{}", item.title, hint),
+        None => item.title.clone(),
+    };
+    let response = ui.add_enabled(
+        item.enabled,
+        egui::Button::new(text)
+            .min_size(egui::vec2(264.0, 36.0))
+            .wrap(),
+    );
+    if let Some(hint) = &item.hint {
+        response.clone().on_hover_text(hint);
+    }
+    response.clicked()
+}
+
+fn scan_menu_action(action: ScanMenuAction) -> ApplicationAction {
+    match action {
+        ScanMenuAction::RescanCurrentTarget => ApplicationAction::RequestFullRescan,
+        ScanMenuAction::ScanAllDrives => ApplicationAction::ChooseAll,
+        ScanMenuAction::ChooseFolder => ApplicationAction::RequestCustomPicker,
     }
 }
 
