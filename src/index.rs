@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -134,6 +134,15 @@ pub struct QueryPage {
     pub total: u64,
 }
 
+/// A folder on the path from a matching file up to its drive root. `matching_files` counts
+/// only files directly inside this folder; the tree builder rolls counts up.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FolderSummary {
+    pub path: PathBuf,
+    pub path_key: Vec<u8>,
+    pub matching_files: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScanState {
     pub completed_at_utc_seconds: i64,
@@ -196,81 +205,95 @@ impl Index {
     }
 
     pub fn query(&self, filter: QueryFilter) -> Result<QueryPage, IndexError> {
-        if let Some((year, month)) = filter.modified_month {
-            if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
-                return Err(IndexError::InvalidMonth { year, month });
-            }
-        }
-
-        let mut clauses = vec!["mode = ?".to_owned()];
-        let mut values = vec![Value::Text(mode_key(filter.mode).to_owned())];
-
-        if let Some(search) = filter.search.as_deref().filter(|text| !text.is_empty()) {
-            clauses.push(
-                "(instr(file_name_search, ?) > 0 OR instr(extension_search, ?) > 0 \
-                 OR instr(path_search, ?) > 0)"
-                    .to_owned(),
-            );
-            let search = search.to_lowercase();
-            values.push(Value::Text(search.clone()));
-            values.push(Value::Text(search.clone()));
-            values.push(Value::Text(search));
-        }
-
-        if let Some(category) = filter.category {
-            clauses.push("category = ?".to_owned());
-            values.push(Value::Text(category_key(category).to_owned()));
-        }
-
-        if let Some(drive) = filter.drive.as_deref() {
-            clauses.push("drive_path = ?".to_owned());
-            values.push(Value::Blob(path_key(drive)));
-        }
-
-        if let Some(parent) = filter.parent_folder.as_deref() {
-            let (lower, upper) = path_key_prefix_range(parent);
-            clauses.push("path_key >= ? AND path_key < ?".to_owned());
-            values.push(Value::Blob(lower));
-            values.push(Value::Blob(upper));
-        }
-
-        if let Some((year, month)) = filter.modified_month {
-            clauses.push(
-                "strftime('%Y-%m', modified_timestamp, 'unixepoch', 'localtime') = ?".to_owned(),
-            );
-            values.push(Value::Text(format!("{year:04}-{month:02}")));
-        }
-
+        let (predicate, values) = filter_predicate(&filter)?;
         let transaction =
             Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)?;
-        let predicate = clauses.join(" AND ");
-        let count_sql = format!("SELECT COUNT(*) FROM entries WHERE {predicate}");
-        let total: i64 =
-            transaction.query_row(&count_sql, params_from_iter(values.iter()), |row| {
-                row.get(0)
-            })?;
+        let page = entry_page(
+            &transaction,
+            &predicate,
+            values,
+            filter.limit,
+            filter.offset,
+        )?;
+        transaction.commit()?;
+        Ok(page)
+    }
 
-        let offset = i64::try_from(filter.offset).map_err(|_| IndexError::OffsetTooLarge)?;
-        let limit = i64::from(filter.limit);
-        let mut page_values = values;
-        page_values.push(Value::Integer(limit));
-        page_values.push(Value::Integer(offset));
-        let query_sql = format!(
-            "SELECT full_path, file_name, extension, size_bytes, modified_timestamp, category, mode \
-             FROM entries WHERE {predicate} ORDER BY path_key ASC LIMIT ? OFFSET ?"
+    /// Returns every folder on the path from each matching file's parent up to its drive root,
+    /// with the number of matching files directly inside that folder (zero for ancestors that
+    /// hold only subfolders). Results are sorted by identity key.
+    pub fn folder_summaries(&self, filter: &QueryFilter) -> Result<Vec<FolderSummary>, IndexError> {
+        let (predicate, values) = filter_predicate(filter)?;
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)?;
+        let sql = format!(
+            "SELECT parent_path, MIN(full_path), COUNT(*) FROM entries WHERE {predicate} \
+             GROUP BY parent_path"
         );
-        let mut entries = Vec::new();
+        let mut direct: HashMap<Vec<u8>, (PathBuf, u64)> = HashMap::new();
         {
-            let mut statement = transaction.prepare(&query_sql)?;
-            let rows = statement.query_map(params_from_iter(page_values.iter()), entry_from_row)?;
+            let mut statement = transaction.prepare(&sql)?;
+            let rows = statement.query_map(params_from_iter(values.iter()), |row| {
+                let parent_key: Vec<u8> = row.get(0)?;
+                let sample = decode_path_sql(row, 1)?;
+                let count: i64 = row.get(2)?;
+                Ok((parent_key, sample, count))
+            })?;
             for row in rows {
-                entries.push(row?);
+                let (parent_key, sample, count) = row?;
+                let Some(folder) = sample.parent().map(Path::to_path_buf) else {
+                    continue;
+                };
+                let count = u64::try_from(count).unwrap_or(0);
+                direct.insert(parent_key, (folder, count));
             }
         }
-        let page = QueryPage {
-            entries,
-            total: total as u64,
-        };
+        transaction.commit()?;
+
+        let mut summaries: HashMap<Vec<u8>, FolderSummary> = HashMap::new();
+        for (folder, count) in direct.into_values() {
+            for ancestor in folder
+                .ancestors()
+                .filter(|ancestor| !ancestor.as_os_str().is_empty())
+            {
+                let key = path_key(ancestor);
+                summaries
+                    .entry(key.clone())
+                    .or_insert_with(|| FolderSummary {
+                        path: ancestor.to_path_buf(),
+                        path_key: key,
+                        matching_files: 0,
+                    });
+            }
+            let key = path_key(&folder);
+            if let Some(summary) = summaries.get_mut(&key) {
+                summary.matching_files += count;
+            }
+        }
+        let mut summaries: Vec<FolderSummary> = summaries.into_values().collect();
+        summaries.sort_by(|left, right| left.path_key.cmp(&right.path_key));
+        Ok(summaries)
+    }
+
+    /// Returns one page of files directly inside `folder` that match `filter`. Subfolder files
+    /// are excluded; subfolders come from [`Index::folder_summaries`].
+    pub fn folder_children(
+        &self,
+        filter: &QueryFilter,
+        folder: &Path,
+    ) -> Result<QueryPage, IndexError> {
+        let (mut predicate, mut values) = filter_predicate(filter)?;
+        predicate.push_str(" AND parent_path = ?");
+        values.push(Value::Blob(path_key(folder)));
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)?;
+        let page = entry_page(
+            &transaction,
+            &predicate,
+            values,
+            filter.limit,
+            filter.offset,
+        )?;
         transaction.commit()?;
         Ok(page)
     }
@@ -1087,6 +1110,88 @@ fn protection_by_unverified(
     } else {
         UnverifiedProtection::None
     }
+}
+
+fn filter_predicate(filter: &QueryFilter) -> Result<(String, Vec<Value>), IndexError> {
+    if let Some((year, month)) = filter.modified_month {
+        if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+            return Err(IndexError::InvalidMonth { year, month });
+        }
+    }
+
+    let mut clauses = vec!["mode = ?".to_owned()];
+    let mut values = vec![Value::Text(mode_key(filter.mode).to_owned())];
+
+    if let Some(search) = filter.search.as_deref().filter(|text| !text.is_empty()) {
+        clauses.push(
+            "(instr(file_name_search, ?) > 0 OR instr(extension_search, ?) > 0 \
+             OR instr(path_search, ?) > 0)"
+                .to_owned(),
+        );
+        let search = search.to_lowercase();
+        values.push(Value::Text(search.clone()));
+        values.push(Value::Text(search.clone()));
+        values.push(Value::Text(search));
+    }
+
+    if let Some(category) = filter.category {
+        clauses.push("category = ?".to_owned());
+        values.push(Value::Text(category_key(category).to_owned()));
+    }
+
+    if let Some(drive) = filter.drive.as_deref() {
+        clauses.push("drive_path = ?".to_owned());
+        values.push(Value::Blob(path_key(drive)));
+    }
+
+    if let Some(parent) = filter.parent_folder.as_deref() {
+        let (lower, upper) = path_key_prefix_range(parent);
+        clauses.push("path_key >= ? AND path_key < ?".to_owned());
+        values.push(Value::Blob(lower));
+        values.push(Value::Blob(upper));
+    }
+
+    if let Some((year, month)) = filter.modified_month {
+        clauses
+            .push("strftime('%Y-%m', modified_timestamp, 'unixepoch', 'localtime') = ?".to_owned());
+        values.push(Value::Text(format!("{year:04}-{month:02}")));
+    }
+
+    Ok((clauses.join(" AND "), values))
+}
+
+fn entry_page(
+    transaction: &Transaction<'_>,
+    predicate: &str,
+    values: Vec<Value>,
+    limit: u32,
+    offset: u64,
+) -> Result<QueryPage, IndexError> {
+    let count_sql = format!("SELECT COUNT(*) FROM entries WHERE {predicate}");
+    let total: i64 = transaction.query_row(&count_sql, params_from_iter(values.iter()), |row| {
+        row.get(0)
+    })?;
+
+    let offset = i64::try_from(offset).map_err(|_| IndexError::OffsetTooLarge)?;
+    let mut page_values = values;
+    page_values.push(Value::Integer(i64::from(limit)));
+    page_values.push(Value::Integer(offset));
+    let query_sql = format!(
+        "SELECT full_path, file_name, extension, size_bytes, modified_timestamp, category, mode \
+         FROM entries WHERE {predicate} ORDER BY path_key ASC LIMIT ? OFFSET ?"
+    );
+    let mut entries = Vec::new();
+    {
+        let mut statement = transaction.prepare(&query_sql)?;
+        let rows = statement.query_map(params_from_iter(page_values.iter()), entry_from_row)?;
+        for row in rows {
+            entries.push(row?);
+        }
+    }
+    Ok(QueryPage {
+        entries,
+        total: total as u64,
+    })
 }
 
 fn entry_from_row(row: &Row<'_>) -> rusqlite::Result<Entry> {

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::admin::{current_user_sid, is_uac_cancelled, new_scan_handoff_token, relaunch_as_admin};
 use crate::folder_tree::{build_folder_tree, FolderTreeNode};
 use crate::format::{format_modified, format_size};
-use crate::index::{Index, QueryFilter, QueryPage};
+use crate::index::{FolderSummary, Index, QueryFilter, QueryPage};
 use crate::paths::{available_drive_roots, drive_root, path_key};
 use crate::repair::{spawn_repair, RepairAction, RepairOutcome, RepairRequest};
 use crate::scan_target::{scan_request, ScanTarget};
@@ -130,7 +130,10 @@ enum ApplicationAction {
     SetCategory(Option<Category>),
     SetDriveFilter(Option<PathBuf>),
     SetParentFilter(Option<PathBuf>),
-    SetMonthFilter { year: String, month: String },
+    SetMonthFilter {
+        year: String,
+        month: String,
+    },
     ClearFilters,
     PreviousPage,
     NextPage,
@@ -149,6 +152,13 @@ enum ApplicationAction {
     OpenFilterFolder,
     SelectTreeFolder(PathBuf),
     ToggleTreeFolder(PathBuf),
+    LoadMoreFolderChildren(PathBuf),
+    FolderSummariesLoaded(Vec<FolderSummary>),
+    FolderChildrenLoaded {
+        folder: PathBuf,
+        offset: u64,
+        page: QueryPage,
+    },
     SetResultsView(ResultsView),
     AdminRelaunchSucceeded,
     AdminRelaunchCancelled,
@@ -198,9 +208,21 @@ struct ApplicationState {
     warning_overflow: usize,
     results_view: ResultsView,
     expanded_folders: HashSet<Vec<u8>>,
+    folder_summaries: Vec<FolderSummary>,
+    folder_child_pages: HashMap<Vec<u8>, FolderChildPage>,
+    folder_child_more: Vec<PathBuf>,
+    tree_dirty: bool,
+    expand_on_refresh: bool,
     admin_status: AdminStatus,
     close_after_relaunch: bool,
     effects: Vec<ApplicationEffect>,
+}
+
+/// Files directly inside one folder, loaded page by page for the Folder Tree.
+#[derive(Default)]
+struct FolderChildPage {
+    entries: Vec<Entry>,
+    total: u64,
 }
 
 impl ApplicationState {
@@ -251,6 +273,11 @@ impl ApplicationState {
             warning_overflow: 0,
             results_view: ResultsView::FolderTree,
             expanded_folders: HashSet::new(),
+            folder_summaries: Vec::new(),
+            folder_child_pages: HashMap::new(),
+            folder_child_more: Vec::new(),
+            tree_dirty: true,
+            expand_on_refresh: true,
             admin_status: AdminStatus::Standard,
             close_after_relaunch: false,
             effects: Vec::new(),
@@ -266,6 +293,101 @@ impl ApplicationState {
         if !self.expanded_folders.remove(&key) {
             self.expanded_folders.insert(key);
         }
+    }
+
+    /// Expands the ancestors of `path` up to its drive root, optionally including `path`.
+    fn expand_path_chain(&mut self, path: &Path, include_self: bool) {
+        let root = drive_root(path);
+        for ancestor in path.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            if include_self || ancestor != path {
+                self.expanded_folders.insert(path_key(ancestor));
+            }
+            if ancestor == root.as_path() {
+                break;
+            }
+        }
+    }
+
+    fn expand_ancestors_for_paths(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            self.expand_path_chain(path, true);
+        }
+    }
+
+    /// Expands the ancestors of every folder with matching files, plus the active folder filter.
+    fn expand_for_refresh(&mut self) {
+        let targets: Vec<PathBuf> = self
+            .folder_summaries
+            .iter()
+            .filter(|summary| summary.matching_files > 0)
+            .map(|summary| summary.path.clone())
+            .collect();
+        for target in &targets {
+            self.expand_path_chain(target, false);
+        }
+        if let Some(parent) = self.parent_filter.clone() {
+            self.expand_path_chain(&parent, true);
+        }
+    }
+
+    fn load_folder_summaries(&mut self, summaries: Vec<FolderSummary>) {
+        self.folder_summaries = summaries;
+        self.folder_child_pages.clear();
+        self.folder_child_more.clear();
+        self.tree_dirty = false;
+        if self.expand_on_refresh {
+            self.expand_for_refresh();
+            self.expand_on_refresh = false;
+        }
+    }
+
+    /// Returns `(folder, offset)` for each expanded folder whose files are not yet loaded,
+    /// plus each folder the user asked to load more files for.
+    fn folder_child_loads(&mut self) -> Vec<(PathBuf, u64)> {
+        let mut loads = Vec::new();
+        for summary in &self.folder_summaries {
+            if summary.matching_files == 0
+                || !self.expanded_folders.contains(&summary.path_key)
+                || self.folder_child_pages.contains_key(&summary.path_key)
+            {
+                continue;
+            }
+            loads.push((summary.path.clone(), 0));
+        }
+        for folder in std::mem::take(&mut self.folder_child_more) {
+            let loaded = self
+                .folder_child_pages
+                .get(&path_key(&folder))
+                .map_or(0, |cached| cached.entries.len() as u64);
+            loads.push((folder, loaded));
+        }
+        loads
+    }
+
+    fn store_folder_child_page(&mut self, folder: &Path, offset: u64, page: QueryPage) {
+        let cached = self.folder_child_pages.entry(path_key(folder)).or_default();
+        if offset == 0 {
+            cached.entries = page.entries;
+        } else {
+            cached.entries.extend(page.entries);
+        }
+        cached.total = page.total;
+    }
+
+    fn loaded_folder_entries(&self) -> Vec<Entry> {
+        self.folder_child_pages
+            .values()
+            .flat_map(|page| page.entries.iter().cloned())
+            .collect()
+    }
+
+    fn folder_has_more_files(&self, folder: &Path) -> bool {
+        self.folder_child_pages
+            .get(&path_key(folder))
+            .is_some_and(|page| (page.entries.len() as u64) < page.total)
     }
 
     fn parent_filter_is(&self, path: &Path) -> bool {
@@ -340,6 +462,13 @@ impl ApplicationState {
         filter.modified_month = self.parsed_month_filter();
         filter.limit = PAGE_SIZE;
         filter.offset = self.page_index.saturating_mul(u64::from(PAGE_SIZE));
+        filter
+    }
+
+    /// The Folder Tree is independent of the flat-list page, so it always starts at offset zero.
+    fn tree_filter(&self) -> QueryFilter {
+        let mut filter = self.query_filter();
+        filter.offset = 0;
         filter
     }
 
@@ -760,6 +889,17 @@ impl ApplicationState {
                 }
             }
             ApplicationAction::ToggleTreeFolder(path) => self.toggle_folder_expanded(&path),
+            ApplicationAction::LoadMoreFolderChildren(folder) => {
+                self.folder_child_more.push(folder);
+            }
+            ApplicationAction::FolderSummariesLoaded(summaries) => {
+                self.load_folder_summaries(summaries);
+            }
+            ApplicationAction::FolderChildrenLoaded {
+                folder,
+                offset,
+                page,
+            } => self.store_folder_child_page(&folder, offset, page),
             ApplicationAction::SetResultsView(view) => self.results_view = view,
             ApplicationAction::AdminRelaunchSucceeded => {
                 self.admin_relaunch_pending = false;
@@ -913,6 +1053,10 @@ impl ApplicationState {
                     ));
                 }
                 self.query_dirty = true;
+                self.tree_dirty = true;
+                if verified {
+                    self.expand_ancestors_for_paths(&result.verified_directories);
+                }
             }
             ScanEvent::Cancelled => {
                 self.active_job = None;
@@ -961,6 +1105,7 @@ impl ApplicationState {
                     ));
                 }
                 self.query_dirty = true;
+                self.tree_dirty = true;
             }
             RepairOutcome::SubtreeRemoved {
                 missing_folder,
@@ -979,6 +1124,7 @@ impl ApplicationState {
                     missing_folder.display()
                 ));
                 self.query_dirty = true;
+                self.tree_dirty = true;
             }
             RepairOutcome::Cancelled { .. } => {
                 self.set_status("The open/repair action was cancelled; the index was preserved.");
@@ -993,6 +1139,8 @@ impl ApplicationState {
         self.page_index = 0;
         self.selection = None;
         self.query_dirty = true;
+        self.tree_dirty = true;
+        self.expand_on_refresh = true;
     }
 
     fn last_page_index(&self) -> u64 {
@@ -1338,6 +1486,64 @@ impl App {
                         .reduce(ApplicationAction::PageLoadFailed(message));
                 }
             }
+        }
+        failure.or_else(|| self.refresh_folder_tree_if_needed())
+    }
+
+    fn refresh_folder_tree_if_needed(&mut self) -> Option<String> {
+        if self.state.is_busy() {
+            return None;
+        }
+        let mut failure = None;
+        if self.state.tree_dirty {
+            let filter = self.state.tree_filter();
+            match self
+                .index
+                .as_ref()
+                .map(|index| index.folder_summaries(&filter))
+            {
+                Some(Ok(summaries)) => {
+                    self.state
+                        .reduce(ApplicationAction::FolderSummariesLoaded(summaries));
+                }
+                Some(Err(error)) => {
+                    failure = Some(error.to_string());
+                    self.state
+                        .reduce(ApplicationAction::FolderSummariesLoaded(Vec::new()));
+                }
+                None => {
+                    failure = Some("the index is unavailable".to_owned());
+                    self.state
+                        .reduce(ApplicationAction::FolderSummariesLoaded(Vec::new()));
+                }
+            }
+        }
+        for (folder, offset) in self.state.folder_child_loads() {
+            let mut filter = self.state.tree_filter();
+            filter.offset = offset;
+            let result = match self.index.as_ref() {
+                Some(index) => index
+                    .folder_children(&filter, &folder)
+                    .map_err(|error| error.to_string()),
+                None => Err("the index is unavailable".to_owned()),
+            };
+            let page = match result {
+                Ok(page) => page,
+                Err(message) => {
+                    if failure.is_none() {
+                        failure = Some(message);
+                    }
+                    QueryPage {
+                        entries: Vec::new(),
+                        total: 0,
+                    }
+                }
+            };
+            self.state.reduce(ApplicationAction::FolderChildrenLoaded {
+                folder,
+                offset,
+                page,
+            });
         }
         failure
     }
@@ -2186,8 +2392,8 @@ fn draw_folder_tree(
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    let roots = build_folder_tree(&state.results);
-    ui.weak("The tree reflects this filtered page, not every folder on disk.");
+    let roots = build_folder_tree(&state.folder_summaries, &state.loaded_folder_entries());
+    ui.weak("The tree reflects every file matching the current mode and filters.");
     let width = ui.available_width();
     let show_size = width >= 420.0;
     let show_details = width >= 620.0;
@@ -2255,7 +2461,7 @@ fn draw_tree_node(
             actions.push(ApplicationAction::SelectTreeFolder(node.path.clone()));
         }
     });
-    ui.weak(format!("{} file(s) on this page", node.file_count()));
+    ui.weak(format!("{} matching file(s)", node.matching_files));
     ui.label("");
     ui.label("Folder");
     ui.end_row();
@@ -2264,12 +2470,29 @@ fn draw_tree_node(
         return;
     }
     for child in &node.folders {
-        draw_tree_node(ui, child, depth + 1, state, actions, show_size, show_details);
+        draw_tree_node(
+            ui,
+            child,
+            depth + 1,
+            state,
+            actions,
+            show_size,
+            show_details,
+        );
     }
     let file_indent = (depth + 1) as f32 * TREE_INDENT + TREE_INDENT;
     for entry in &node.files {
         draw_file_name_cell(ui, entry, file_indent, state, actions);
         draw_metadata_cells(ui, entry, show_size, show_details);
+        ui.end_row();
+    }
+    if state.folder_has_more_files(&node.path) {
+        ui.horizontal(|ui| {
+            ui.add_space(file_indent);
+            if ui.small_button("Load more files").clicked() {
+                actions.push(ApplicationAction::LoadMoreFolderChildren(node.path.clone()));
+            }
+        });
         ui.end_row();
     }
 }
@@ -2441,11 +2664,12 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
-    use crate::index::QueryPage;
+    use crate::index::{FolderSummary, QueryPage};
+    use crate::paths::path_key;
     use crate::repair::{RepairAction, RepairOutcome, RepairRequest};
     use crate::scan_target::ScanTarget;
     use crate::scanner::{Category, Entry, Mode, ScanEvent, ScanRequest, ScanResult, ScanScope};
@@ -2453,12 +2677,21 @@ mod tests {
     use crate::folder_tree::build_folder_tree;
 
     use super::{
-        compact_folder_chain, mode_index, scan_popup_close_action, ActiveJob, AdminStatus, App,
+        compact_folder_chain, scan_popup_close_action, ActiveJob, AdminStatus, App,
         ApplicationAction, ApplicationEffect, ApplicationState, ResultsView, ScanKind, PAGE_SIZE,
     };
 
     fn drives() -> Vec<PathBuf> {
         vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")]
+    }
+
+    fn summary(path: &str, matching_files: u64) -> FolderSummary {
+        let path = PathBuf::from(path);
+        FolderSummary {
+            path_key: path_key(&path),
+            path,
+            matching_files,
+        }
     }
 
     fn entry(path: &str, mode: Mode, category: Category) -> Entry {
@@ -2641,7 +2874,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_target_filters_and_pagination_change_only_when_scan_is_confirmed() {
+    fn custom_target_filters_align_before_standard_scan_confirmation() {
         let mut state = ApplicationState::new(true, drives(), drives(), [false, false]);
         state.admin_status = AdminStatus::Standard;
         state.scan_target = ScanTarget::Custom(PathBuf::from(r"C:\Photos"));
@@ -2655,9 +2888,10 @@ mod tests {
 
         state.reduce(ApplicationAction::RequestFullRescan);
         assert_eq!(state.pending_scan, Some(expected.clone()));
-        assert_eq!(state.drive_filter, Some(drives()[1].clone()));
-        assert_eq!(state.parent_filter, Some(PathBuf::from(r"D:\Old")));
-        assert_eq!(state.page_index, 4);
+        assert_eq!(state.drive_filter, Some(drives()[0].clone()));
+        assert_eq!(state.parent_filter, Some(PathBuf::from(r"C:\Photos")));
+        assert_eq!(state.page_index, 0);
+        assert!(state.query_dirty);
 
         state.reduce(ApplicationAction::ConfirmStandardScan);
         assert_eq!(state.drive_filter, Some(drives()[0].clone()));
@@ -3215,6 +3449,7 @@ mod tests {
     #[test]
     fn scan_with_no_verified_targets_reports_preserved_index() {
         let mut state = initialized_state(Mode::Media);
+        let scan_state_before = state.mode_scanned(Mode::Media);
         state.reduce(ApplicationAction::RequestFullRescan);
         activate_queued_scan(&mut state);
 
@@ -3228,8 +3463,10 @@ mod tests {
             },
         )));
 
-        assert!(!state.mode_scan_state[mode_index(Mode::Media)]);
-        assert!(state.status_message.contains("existing index entries were preserved"));
+        assert_eq!(state.mode_scanned(Mode::Media), scan_state_before);
+        assert!(state
+            .status_message
+            .contains("existing index entries were preserved"));
     }
 
     fn state_with_selected_photo() -> (ApplicationState, Entry) {
@@ -3379,13 +3616,65 @@ mod tests {
             Mode::Media,
             Category::Image,
         );
-        let roots = build_folder_tree(&[photo]);
+        let roots = build_folder_tree(
+            &[summary(r"C:\Photos\2024\Trip", 1)],
+            std::slice::from_ref(&photo),
+        );
         let (label, deepest) = compact_folder_chain(&roots[0]);
 
         assert_eq!(deepest.path, PathBuf::from(r"C:\Photos\2024\Trip"));
         assert_eq!(deepest.files.len(), 1);
         assert!(label.ends_with("Trip"));
         assert!(label.contains("Photos"));
+    }
+
+    #[test]
+    fn scan_completion_expands_target_and_its_ancestors() {
+        let mut state = initialized_state(Mode::Media);
+        state.expand_ancestors_for_paths(&[PathBuf::from(r"C:\Photos\2024\Trip")]);
+
+        for folder in [
+            r"C:\",
+            r"C:\Photos",
+            r"C:\Photos\2024",
+            r"C:\Photos\2024\Trip",
+        ] {
+            assert!(
+                state.folder_is_expanded(Path::new(folder)),
+                "{folder} should be expanded"
+            );
+        }
+        assert!(!state.folder_is_expanded(Path::new(r"D:\")));
+    }
+
+    #[test]
+    fn filter_change_expands_ancestors_of_visible_results() {
+        let mut state = initialized_state(Mode::Media);
+        state.expand_on_refresh = true;
+        state.load_folder_summaries(vec![
+            summary(r"C:\", 0),
+            summary(r"C:\Photos", 0),
+            summary(r"C:\Photos\2024", 0),
+            summary(r"C:\Photos\2024\Trip", 1),
+        ]);
+
+        assert!(state.folder_is_expanded(Path::new(r"C:\Photos\2024")));
+        assert!(!state.folder_is_expanded(Path::new(r"C:\Photos\2024\Trip")));
+        assert!(!state.expand_on_refresh);
+    }
+
+    #[test]
+    fn unrelated_refresh_keeps_user_collapsed_folder_collapsed() {
+        let mut state = initialized_state(Mode::Media);
+        let summaries = vec![summary(r"C:\Photos\2024\Trip", 1)];
+        state.expand_on_refresh = true;
+        state.load_folder_summaries(summaries.clone());
+        assert!(state.folder_is_expanded(Path::new(r"C:\Photos\2024")));
+
+        state.toggle_folder_expanded(Path::new(r"C:\Photos\2024"));
+        state.load_folder_summaries(summaries);
+
+        assert!(!state.folder_is_expanded(Path::new(r"C:\Photos\2024")));
     }
 
     #[test]
@@ -3457,18 +3746,17 @@ mod tests {
         activate_queued_scan(&mut state);
 
         state.reduce(ApplicationAction::RequestCancellation);
-        state.reduce(ApplicationAction::RequestCancellation);
-
+        assert!(matches!(
+            state.effects.as_slice(),
+            [ApplicationEffect::CancelWorker]
+        ));
         assert!(state.is_busy());
         assert!(!state.scan_cancel_controls_enabled());
-        assert_eq!(
-            state
-                .effects
-                .iter()
-                .filter(|effect| matches!(effect, ApplicationEffect::CancelWorker))
-                .count(),
-            1
-        );
+
+        state.reduce(ApplicationAction::RequestCancellation);
+        assert!(state.effects.is_empty());
+        assert!(state.is_busy());
+        assert!(!state.scan_cancel_controls_enabled());
 
         state.reduce(ApplicationAction::ScanEvent(ScanEvent::Cancelled));
         assert!(!state.is_busy());

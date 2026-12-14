@@ -7,7 +7,9 @@ layout in
 [`2026-12-04-rustyfiles-shiori-integration-design.md`](./2026-12-04-rustyfiles-shiori-integration-design.md).
 It is normative for scan-flow behavior where the documents differ. All other
 index, tree, file-opening, elevation, consent, and missing-file guarantees in
-the integration design remain in force.
+the integration design remain in force. The Drive-rooted Folder Tree
+(merging, ancestor anchoring, and auto-expansion) is specified separately in
+[`2026-12-13-drive-rooted-folder-tree-design.md`](./2026-12-13-drive-rooted-folder-tree-design.md).
 
 ## Goals
 
@@ -88,6 +90,20 @@ Give the scan confirmation popup comfortable internal spacing and a clear,
 consistent button layout for its three choices. Preserve the existing
 responsive result scrolling and the status area.
 
+The result action toolbar (**Open**, **Open with…**, **Open containing
+folder**, **Rescan selected folder**) wraps onto additional rows or scrolls
+horizontally at narrow widths. No button label is clipped.
+
+The **Type** filter options depend on the active top-level mode and match the
+categories the scanner indexes:
+
+- **Media**: **All**, **Image**, **Video**.
+- **Docs**: **All**, **Document**.
+
+The prototype's **Audio** and **Archive** options have no backing category in
+the scanner, so they are not offered. Adding them would require scanner and
+index changes outside this revision.
+
 ## Preserved safety and repair rules
 
 - Elevation remains an explicit, one-shot `runas` handoff carrying the exact
@@ -108,15 +124,22 @@ responsive result scrolling and the status area.
 
 Add focused UI/state tests for the dropdown choices, immediate custom-picker
 continuation, picker cancellation/failure, custom filter and page alignment,
-standard/elevated/handoff starts, and progress popup terminal/cancellation
-behavior. In particular, verify that closing the popup requests cancellation
+standard/elevated/handoff starts, progress popup terminal/cancellation
+behavior, and mode-dependent Type options. In particular, verify that closing the popup requests cancellation
 but does not hide it before the worker's terminal event, and that cancelled
 results are not committed. Keep the existing index, scanner, repair, and UI
 tests.
 
 Update the integration design and README to describe the dropdown, direct
 custom-scan continuation, direct Rescan action, progress popup and delayed
-close during cancellation, responsive control placement, elevation behavior,
-and preserved missing-file notice. Manually verify picker cancellation,
-window resizing, standard and elevated scans, UAC cancellation, and scan
-cancellation on Windows.
+close during cancellation, mode-dependent Type options, responsive control placement, elevation behavior,
+and preserved missing-file notice.
+
+Manual verification on Windows:
+
+- Picker cancellation leaves the target, filters, page, and status unchanged.
+- At normal and narrow widths, long labels truncate with a full-path tooltip,
+  the result toolbar wraps or scrolls without clipping, and Scan, Rescan, and
+  filters stay reachable.
+- Standard and elevated scans, UAC cancellation, and scan cancellation behave
+  as described above.
