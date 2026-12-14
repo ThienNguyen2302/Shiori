@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::scan_target::ScanTarget;
 
@@ -99,7 +99,11 @@ mod tests {
     #[test]
     fn every_item_is_disabled_while_scan_controls_are_disabled() {
         let target = ScanTarget::Custom(PathBuf::from(r"C:\Photos"));
-        assert!(scan_menu_items(&target, true).iter().all(|item| !item.enabled));
-        assert!(scan_menu_items(&ScanTarget::All, true).iter().all(|item| !item.enabled));
+        assert!(scan_menu_items(&target, true)
+            .iter()
+            .all(|item| !item.enabled));
+        assert!(scan_menu_items(&ScanTarget::All, true)
+            .iter()
+            .all(|item| !item.enabled));
     }
 }

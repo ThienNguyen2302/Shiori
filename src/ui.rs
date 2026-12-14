@@ -2193,10 +2193,8 @@ fn draw_scan_filter_bar(
             .on_hover_text(target_label.clone());
 
             theme::primary_scope(ui, |ui| {
-                let items = scan_menu::scan_menu_items(
-                    &state.scan_target,
-                    state.scan_controls_disabled(),
-                );
+                let items =
+                    scan_menu::scan_menu_items(&state.scan_target, state.scan_controls_disabled());
                 ui.add_enabled_ui(!state.scan_controls_disabled(), |ui| {
                     ui.menu_button("Scan ▾", |ui| {
                         ui.set_min_width(280.0);
