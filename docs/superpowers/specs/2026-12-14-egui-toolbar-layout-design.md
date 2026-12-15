@@ -49,8 +49,15 @@ and a right-cluster width:
 - Otherwise both clusters go into one `horizontal_wrapped` row, so narrow windows
   stack them.
 
-Because `right_to_left` lays items out in reverse, the scan group is wrapped in
-an inner `horizontal_wrapped` so its children keep their order and can wrap.
+Because `right_to_left` lays items out in reverse, the scan group uses an inner
+`horizontal` to keep the target label first and the `Scan ▾` button immediately
+after it. The label remains visible and truncated at all widths, with the full
+path available on hover.
+
+The 320 px scan-group reservation leaves 162 px for the button after the
+150 px target label and the 8 px horizontal item spacing configured in
+`src/theme.rs`. The short menu-button label and its padding must fit within that
+remaining space; confirm the rendered fit at normal and narrow widths.
 
 ### 2. Folder-scope strip
 
@@ -115,8 +122,14 @@ This is the step to run after the user approves implementation.
 3. `cargo test`. No new tests are planned, because this is layout-only. Add a
    test only if a pure helper with real logic is introduced.
 4. Static cross-check against `shiori_desktop_ui_prototype.html`:
-   - Filter row: search, Type, Drive, Month, and Clear all filters sit left. The
-     scan group sits right.
+   - Filter/scan bar structure (`shiori_desktop_ui_prototype.html` lines 134–139):
+     the wrapped filter cluster sits left and the grouped scan control sits
+     right.
+   - Scan group (`shiori_desktop_ui_prototype.html` lines 222–249): the target
+     display precedes the `Scan ▾` button; the target truncates and exposes its
+     full value through the title tooltip.
+   - Shiori intentionally keeps its target label visible at narrow widths,
+     unlike the prototype's `hidden md:inline-flex` target chip.
    - Results bar: view toggle and item actions left, pagination right.
    - Table columns: consistent gaps across Name, Size, Modified, and Type.
 5. Width checks, both by reading the layout code and, if possible, by running the

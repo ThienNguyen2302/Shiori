@@ -89,7 +89,7 @@ fn draw_split_row(
 }
 ```
 
-In the split branch, wrap the right-side controls in their own `ui.horizontal_wrapped` so the right-to-left parent layout does not reverse their visible order and narrow widths can wrap. Do not retain both closures for later calls; each is `FnOnce`.
+Each right-side closure controls its own child order. `draw_scan_group` uses `ui.horizontal` so the target label and scan button stay together; pagination uses `ui.horizontal_wrapped` so it can wrap at narrow widths. Do not retain both closures for later calls; each is `FnOnce`.
 
 - [x] **Step 2: Separate filter controls, scan controls, and folder actions**
 
@@ -109,7 +109,7 @@ if let Some(error) = &state.month_filter_error {
 }
 ```
 
-Move the existing search, Type, Drive, Month, and Clear all filters controls intact into `draw_filter_controls`; set the search input desired width to `200.0`. Keep the existing filter action payloads and ordering. Move the scan target label and existing `theme::primary_scope` / `Scan ▾` menu intact into `draw_scan_group`; keep the target label at its current 150 px size, the menu minimum width at 280 px, and the call to `scan_menu::scan_menu_items` unchanged. The scan group must not add a separate `Rescan` button.
+Move the existing search, Type, Drive, Month, and Clear all filters controls intact into `draw_filter_controls`; set the search input desired width to `200.0`. Keep the existing filter action payloads and ordering. Move the scan target label and existing `theme::primary_scope` / `Scan ▾` menu intact into `draw_scan_group`; use `ui.horizontal` so the target label is first and the button follows on the same row. Keep the target label at its current 150 px size with truncation and the full path on hover, the menu minimum width at 280 px, and the call to `scan_menu::scan_menu_items` unchanged. The scan group must not add a separate `Rescan` button.
 
 Move the folder label and folder actions into `draw_folder_scope_strip`. Keep the existing behavior exactly:
 
@@ -267,10 +267,12 @@ Run the app with `cargo run`. Compare against `shiori_desktop_ui_prototype.html`
 
 1. At about 1024 px, filters occupy the left cluster and the scan target plus `Scan ▾` occupy the right cluster.
 2. At 640 px, the split-row helper takes its wrapping branch; labels and buttons are not clipped or squeezed to unusable widths.
-3. Folder-scope controls are below the filter/scan row, and their existing visibility and enabled behavior remains unchanged.
-4. The results view toggle and item actions are on the left; `Previous`, the page indicator, and `Next` are on the right at normal width and wrap without clipping at narrow width.
-5. The tree and flat-list columns have visibly consistent horizontal and vertical breathing room, and the existing conditional columns still appear at their current breakpoints.
-6. The prototype's spatial hierarchy is matched without adding the privilege pill, a new target chip, visual polish, or changing the scan menu.
+3. In `shiori_desktop_ui_prototype.html` lines 134–139, confirm the filter group is left aligned and the scan group is positioned to its right.
+4. In `shiori_desktop_ui_prototype.html` lines 222–249, confirm target display precedes the `Scan ▾` button and the target has truncation plus a full-value title. In Shiori, confirm the 150 px label, 8 px item gap, and button fit within the 320 px reservation (162 px remains for the button).
+5. Folder-scope controls are below the filter/scan row, and their existing visibility and enabled behavior remains unchanged.
+6. The results view toggle and item actions are on the left; `Previous`, the page indicator, and `Next` are on the right at normal width and wrap without clipping at narrow width.
+7. The tree and flat-list columns have visibly consistent horizontal and vertical breathing room, and the existing conditional columns still appear at their current breakpoints.
+8. The prototype's spatial hierarchy is matched without adding the privilege pill, a new target chip, visual polish, or changing the scan menu.
 
 If the right cluster does not fit its 320 px reservation, or pagination does not fit 300 px, adjust only the corresponding width constant based on observed rendered widths, then repeat this visual check and the repository checks.
 

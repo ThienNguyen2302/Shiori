@@ -2195,7 +2195,7 @@ fn draw_scan_group(
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         let target_label = match &state.scan_target {
             ScanTarget::All => "All available drives".to_owned(),
             ScanTarget::Custom(path) => path.display().to_string(),
