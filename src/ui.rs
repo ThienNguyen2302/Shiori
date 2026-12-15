@@ -25,6 +25,9 @@ const MAX_MESSAGES_PER_FRAME: usize = 256;
 const MAX_VISIBLE_WARNINGS: usize = 24;
 const TREE_INDENT: f32 = 16.0;
 const ERROR_COLOR: egui::Color32 = theme::ERROR;
+const SPLIT_ROW_MIN_WIDTH: f32 = 760.0;
+const SCAN_GROUP_WIDTH: f32 = 320.0;
+const RESULTS_PAGINATION_WIDTH: f32 = 300.0;
 const CONSENT_COPY: &str = "Shiori indexes file metadata locally on this device only. \
 It never uploads files or index data. It does not move, modify, copy, or delete your \
 original files; indexed originals remain unchanged.";
@@ -2044,6 +2047,51 @@ fn draw_scan_filter_bar(
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
+    draw_split_row(
+        ui,
+        actions,
+        SCAN_GROUP_WIDTH,
+        |ui, actions| draw_filter_controls(ui, state, actions),
+        |ui, actions| draw_scan_group(ui, state, actions),
+    );
+    draw_folder_scope_strip(ui, state, actions);
+    if let Some(error) = &state.month_filter_error {
+        ui.colored_label(ERROR_COLOR, error.as_str());
+    }
+}
+
+fn draw_split_row(
+    ui: &mut egui::Ui,
+    actions: &mut Vec<ApplicationAction>,
+    right_width: f32,
+    add_left: impl FnOnce(&mut egui::Ui, &mut Vec<ApplicationAction>),
+    add_right: impl FnOnce(&mut egui::Ui, &mut Vec<ApplicationAction>),
+) {
+    if ui.available_width() < SPLIT_ROW_MIN_WIDTH {
+        ui.horizontal_wrapped(|ui| {
+            add_left(ui, actions);
+            add_right(ui, actions);
+        });
+        return;
+    }
+
+    ui.horizontal(|ui| {
+        let left_width =
+            (ui.available_width() - right_width - ui.spacing().item_spacing.x).max(0.0);
+        ui.allocate_ui(egui::vec2(left_width, 0.0), |ui| {
+            ui.horizontal_wrapped(|ui| add_left(ui, actions));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            add_right(ui, actions);
+        });
+    });
+}
+
+fn draw_filter_controls(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
     let mut search = state.search.clone();
     let mut year = state.month_year.clone();
     let mut month = state.month_number.clone();
@@ -2051,7 +2099,7 @@ fn draw_scan_filter_bar(
         if ui
             .add(
                 egui::TextEdit::singleline(&mut search)
-                    .desired_width(150.0)
+                    .desired_width(200.0)
                     .hint_text("Name, extension, or path"),
             )
             .changed()
@@ -2136,6 +2184,53 @@ fn draw_scan_filter_bar(
             actions.push(ApplicationAction::SetMonthFilter { year, month });
         }
 
+        if ui.button("Clear all filters").clicked() {
+            actions.push(ApplicationAction::ClearFilters);
+        }
+    });
+}
+
+fn draw_scan_group(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let target_label = match &state.scan_target {
+            ScanTarget::All => "All available drives".to_owned(),
+            ScanTarget::Custom(path) => path.display().to_string(),
+        };
+
+        ui.add_sized(
+            [150.0, ui.spacing().interact_size.y],
+            egui::Label::new(target_label.clone()).truncate(),
+        )
+        .on_hover_text(target_label.clone());
+
+        theme::primary_scope(ui, |ui| {
+            let items =
+                scan_menu::scan_menu_items(&state.scan_target, state.scan_controls_disabled());
+            ui.add_enabled_ui(!state.scan_controls_disabled(), |ui| {
+                ui.menu_button("Scan ▾", |ui| {
+                    ui.set_min_width(280.0);
+                    for item in &items {
+                        if draw_scan_menu_item(ui, item) {
+                            actions.push(scan_menu_action(item.action));
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
+        });
+    });
+}
+
+fn draw_folder_scope_strip(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
         let folder_label = state
             .parent_filter
             .as_deref()
@@ -2146,6 +2241,7 @@ fn draw_scan_filter_bar(
             egui::Label::new(folder_label.clone()).truncate(),
         )
         .on_hover_text(folder_label);
+
         if ui
             .add_enabled(
                 state.selection.is_some() && !state.scan_controls_disabled(),
@@ -2175,45 +2271,7 @@ fn draw_scan_filter_bar(
                 actions.push(ApplicationAction::SetParentFilter(None));
             }
         }
-        if ui.button("Clear all filters").clicked() {
-            actions.push(ApplicationAction::ClearFilters);
-        }
-
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            let target_label = match &state.scan_target {
-                ScanTarget::All => "All available drives".to_owned(),
-                ScanTarget::Custom(path) => path.display().to_string(),
-            };
-
-            ui.add_sized(
-                [150.0, ui.spacing().interact_size.y],
-                egui::Label::new(target_label.clone()).truncate(),
-            )
-            .on_hover_text(target_label.clone());
-
-            theme::primary_scope(ui, |ui| {
-                let items = scan_menu::scan_menu_items(
-                    &state.scan_target,
-                    state.scan_controls_disabled(),
-                );
-                ui.add_enabled_ui(!state.scan_controls_disabled(), |ui| {
-                    ui.menu_button("Scan ▾", |ui| {
-                        ui.set_min_width(280.0);
-                        for item in &items {
-                            if draw_scan_menu_item(ui, item) {
-                                actions.push(scan_menu_action(item.action));
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                });
-            });
-        });
     });
-    if let Some(error) = &state.month_filter_error {
-        ui.colored_label(ERROR_COLOR, error.as_str());
-    }
 }
 
 fn draw_scan_menu_item(ui: &mut egui::Ui, item: &ScanMenuItem) -> bool {
@@ -2316,70 +2374,81 @@ fn draw_results_toolbar(
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        for (view, label) in [
-            (ResultsView::FolderTree, "Folder Tree"),
-            (ResultsView::FlatList, "Flat List"),
-        ] {
-            if ui
-                .selectable_label(state.results_view == view, label)
-                .clicked()
-            {
-                actions.push(ApplicationAction::SetResultsView(view));
-            }
-        }
+    draw_split_row(
+        ui,
+        actions,
+        RESULTS_PAGINATION_WIDTH,
+        |ui, actions| {
+            ui.horizontal_wrapped(|ui| {
+                for (view, label) in [
+                    (ResultsView::FolderTree, "Folder Tree"),
+                    (ResultsView::FlatList, "Flat List"),
+                ] {
+                    if ui
+                        .selectable_label(state.results_view == view, label)
+                        .clicked()
+                    {
+                        actions.push(ApplicationAction::SetResultsView(view));
+                    }
+                }
 
-        ui.separator();
-        let can_open = state.selection.is_some() && !state.scan_controls_disabled();
-        if ui
-            .add_enabled(can_open, egui::Button::new("Open"))
-            .on_hover_text("Open with the default app; falls back to Open with… if none is set.")
-            .clicked()
-        {
-            actions.push(ApplicationAction::OpenSelectedFile);
-        }
-        if ui
-            .add_enabled(can_open, egui::Button::new("Open with…"))
-            .clicked()
-        {
-            actions.push(ApplicationAction::OpenSelectedWith);
-        }
-        if ui
-            .add_enabled(can_open, egui::Button::new("Open containing folder"))
-            .clicked()
-        {
-            actions.push(ApplicationAction::OpenSelectedFolder);
-        }
-        if ui
-            .add_enabled(
-                state.selection.is_some()
-                    && !state.scan_controls_disabled()
-                    && state.pending_scan_target.is_none(),
-                egui::Button::new("Rescan selected folder"),
-            )
-            .clicked()
-        {
-            actions.push(ApplicationAction::RequestFolderRescan);
-        }
-
-        ui.separator();
-        if ui
-            .add_enabled(state.page_index > 0, egui::Button::new("Previous"))
-            .clicked()
-        {
-            actions.push(ApplicationAction::PreviousPage);
-        }
-        ui.label(page_summary(state));
-        if ui
-            .add_enabled(
-                state.page_index < state.last_page_index(),
-                egui::Button::new("Next"),
-            )
-            .clicked()
-        {
-            actions.push(ApplicationAction::NextPage);
-        }
-    });
+                ui.separator();
+                let can_open = state.selection.is_some() && !state.scan_controls_disabled();
+                if ui
+                    .add_enabled(can_open, egui::Button::new("Open"))
+                    .on_hover_text(
+                        "Open with the default app; falls back to Open with… if none is set.",
+                    )
+                    .clicked()
+                {
+                    actions.push(ApplicationAction::OpenSelectedFile);
+                }
+                if ui
+                    .add_enabled(can_open, egui::Button::new("Open with…"))
+                    .clicked()
+                {
+                    actions.push(ApplicationAction::OpenSelectedWith);
+                }
+                if ui
+                    .add_enabled(can_open, egui::Button::new("Open containing folder"))
+                    .clicked()
+                {
+                    actions.push(ApplicationAction::OpenSelectedFolder);
+                }
+                if ui
+                    .add_enabled(
+                        state.selection.is_some()
+                            && !state.scan_controls_disabled()
+                            && state.pending_scan_target.is_none(),
+                        egui::Button::new("Rescan selected folder"),
+                    )
+                    .clicked()
+                {
+                    actions.push(ApplicationAction::RequestFolderRescan);
+                }
+            });
+        },
+        |ui, actions| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(state.page_index > 0, egui::Button::new("Previous"))
+                    .clicked()
+                {
+                    actions.push(ApplicationAction::PreviousPage);
+                }
+                ui.label(page_summary(state));
+                if ui
+                    .add_enabled(
+                        state.page_index < state.last_page_index(),
+                        egui::Button::new("Next"),
+                    )
+                    .clicked()
+                {
+                    actions.push(ApplicationAction::NextPage);
+                }
+            });
+        },
+    );
 }
 
 fn draw_results(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<ApplicationAction>) {
@@ -2426,6 +2495,7 @@ fn draw_folder_tree(
     }
     egui::Grid::new("shiori_folder_tree")
         .striped(true)
+        .spacing([16.0, 6.0])
         .num_columns(4)
         .show(ui, |ui| {
             draw_header_row(ui, &headers);
@@ -2528,6 +2598,7 @@ fn draw_flat_list(
     let show_folder = width >= 320.0;
     egui::Grid::new("shiori_result_grid")
         .striped(true)
+        .spacing([16.0, 6.0])
         .num_columns(5)
         .show(ui, |ui| {
             let mut headers = vec!["Name"];
