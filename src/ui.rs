@@ -2068,9 +2068,14 @@ fn draw_split_row(
     add_right: impl FnOnce(&mut egui::Ui, &mut Vec<ApplicationAction>),
 ) {
     if ui.available_width() < SPLIT_ROW_MIN_WIDTH {
-        ui.horizontal_wrapped(|ui| {
+        ui.vertical(|ui| {
             add_left(ui, actions);
-            add_right(ui, actions);
+            let row_width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                egui::vec2(row_width, 0.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| add_right(ui, actions),
+            );
         });
         return;
     }
@@ -2429,7 +2434,7 @@ fn draw_results_toolbar(
             });
         },
         |ui, actions| {
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 if ui
                     .add_enabled(state.page_index > 0, egui::Button::new("Previous"))
                     .clicked()

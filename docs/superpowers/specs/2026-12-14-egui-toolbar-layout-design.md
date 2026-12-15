@@ -46,13 +46,15 @@ and a right-cluster width:
 - If available width is at least `SPLIT_ROW_MIN_WIDTH` (760 px), the left
   cluster is placed in an `allocate_ui` sized to the remaining width. The right
   cluster is placed with `right_to_left` alignment.
-- Otherwise both clusters go into one `horizontal_wrapped` row, so narrow windows
-  stack them.
+- Otherwise the clusters are placed in separate vertical rows. The left cluster
+  keeps its own wrapping behavior, while the right cluster is aligned to the
+  right edge and remains a single unit.
 
 Because `right_to_left` lays items out in reverse, the scan group uses an inner
 `horizontal` to keep the target label first and the `Scan ▾` button immediately
 after it. The label remains visible and truncated at all widths, with the full
-path available on hover.
+path available on hover. The group does not wrap its target and button onto
+separate lines.
 
 The 320 px scan-group reservation leaves 162 px for the button after the
 150 px target label and the 8 px horizontal item spacing configured in
@@ -83,8 +85,8 @@ filter/scan row so its controls do not crowd the filters.
   actions `Open`, `Open with...`, `Open containing folder`, and
   `Rescan selected folder`.
 - **Right:** `Previous`, the `page_summary` label, and `Next`. The separator
-  before `Previous` is removed. Pagination is wrapped in an inner
-  `horizontal_wrapped` to keep its order and avoid clipping at narrow widths. Its
+  before `Previous` is removed. Pagination uses one inner `horizontal` group so
+  its three controls stay together when the toolbar wraps at narrow widths. Its
   reserved width is about 300 px.
 
 ### 4. Tables
@@ -135,8 +137,9 @@ This is the step to run after the user approves implementation.
 5. Width checks, both by reading the layout code and, if possible, by running the
    app:
    - At 760 px and above, the split row is used.
-   - Below 760 px and at 640 px and below, the controls wrap into a single flow
-     with no clipped text.
+   - Below 760 px, the left and right clusters occupy separate rows; at 640 px
+     the scan target/button group and pagination group remain intact and
+     right-aligned.
    - Record any mismatch with the prototype.
 
 Limitation: the current tooling cannot render the egui window. Unless computer

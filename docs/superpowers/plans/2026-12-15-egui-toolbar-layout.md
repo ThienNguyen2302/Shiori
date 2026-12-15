@@ -4,7 +4,7 @@
 
 **Goal:** Reorganize the egui filter, scan, results-action, and table layouts to match the spatial hierarchy of `shiori_desktop_ui_prototype.html` without changing scanning, indexing, filtering, or tree behavior.
 
-**Architecture:** Keep the layout changes in `src/ui.rs`. Add one helper that places a left content closure beside a right-aligned closure when there is room and wraps both at narrower widths; use it for the filter/scan row and results toolbar. Move folder controls to a separate strip and add explicit grid spacing, leaving state/action handling in the existing controls.
+**Architecture:** Keep the layout changes in `src/ui.rs`. Add one helper that places a left content closure beside a right-aligned closure when there is room and stacks the cohesive groups at narrower widths; use it for the filter/scan row and results toolbar. Move folder controls to a separate strip and add explicit grid spacing, leaving state/action handling in the existing controls.
 
 **Tech Stack:** Rust 2021, `eframe`/`egui` pinned to `=0.31.1`, Cargo.
 
@@ -20,7 +20,8 @@
 - `month_filter_error` remains shown below the filter controls, in error color.
 - Pagination, drive-rooted tree anchoring, `path_key` merging, and expand and collapse state are unchanged.
 - Use a 760 px split-row threshold, a 320 px scan group reservation, and a 300 px pagination reservation; verify actual fit in the running UI.
-- At widths below the split threshold, controls wrap rather than being squeezed or clipped.
+- Below the split threshold, the left and right clusters use separate rows. The
+  right cluster stays right-aligned and its controls stay together.
 
 ---
 
@@ -69,9 +70,14 @@ fn draw_split_row(
     add_right: impl FnOnce(&mut egui::Ui, &mut Vec<ApplicationAction>),
 ) {
     if ui.available_width() < SPLIT_ROW_MIN_WIDTH {
-        ui.horizontal_wrapped(|ui| {
+        ui.vertical(|ui| {
             add_left(ui, actions);
-            add_right(ui, actions);
+            let row_width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                egui::vec2(row_width, 0.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| add_right(ui, actions),
+            );
         });
         return;
     }
@@ -89,7 +95,7 @@ fn draw_split_row(
 }
 ```
 
-Each right-side closure controls its own child order. `draw_scan_group` uses `ui.horizontal` so the target label and scan button stay together; pagination uses `ui.horizontal_wrapped` so it can wrap at narrow widths. Do not retain both closures for later calls; each is `FnOnce`.
+Each right-side closure controls its own child order. `draw_scan_group` uses `ui.horizontal` so the target label and scan button stay together; pagination uses `ui.horizontal` so `Previous`, the page summary, and `Next` remain a single group. Do not retain both closures for later calls; each is `FnOnce`.
 
 - [x] **Step 2: Separate filter controls, scan controls, and folder actions**
 
@@ -185,7 +191,7 @@ Move the existing view toggle and the existing `can_open` / action-button code i
 
 - [x] **Step 2: Put pagination on the right**
 
-Use `draw_split_row(ui, actions, RESULTS_PAGINATION_WIDTH, left, right)`. In the right closure, use an inner `ui.horizontal_wrapped` and preserve the order `Previous`, `page_summary(state)`, `Next`. Keep the current enable conditions and dispatches (`PreviousPage`, `NextPage`). Remove only the separator that currently precedes `Previous`.
+Use `draw_split_row(ui, actions, RESULTS_PAGINATION_WIDTH, left, right)`. In the right closure, use an inner `ui.horizontal` and preserve the order `Previous`, `page_summary(state)`, `Next`. Keep the current enable conditions and dispatches (`PreviousPage`, `NextPage`). Remove only the separator that currently precedes `Previous`.
 
 - [ ] **Step 3: Run formatting and behavior tests**
 
@@ -266,11 +272,11 @@ Expected: each command exits with status 0. If one fails, fix only failures caus
 Run the app with `cargo run`. Compare against `shiori_desktop_ui_prototype.html` at a normal desktop width (about 1024 px) and a narrow width (640 px). Confirm:
 
 1. At about 1024 px, filters occupy the left cluster and the scan target plus `Scan ▾` occupy the right cluster.
-2. At 640 px, the split-row helper takes its wrapping branch; labels and buttons are not clipped or squeezed to unusable widths.
+2. At 640 px, the split-row helper stacks its groups; the scan target/button and pagination controls stay together on their own right-aligned rows.
 3. In `shiori_desktop_ui_prototype.html` lines 134–139, confirm the filter group is left aligned and the scan group is positioned to its right.
 4. In `shiori_desktop_ui_prototype.html` lines 222–249, confirm target display precedes the `Scan ▾` button and the target has truncation plus a full-value title. In Shiori, confirm the 150 px label, 8 px item gap, and button fit within the 320 px reservation (162 px remains for the button).
 5. Folder-scope controls are below the filter/scan row, and their existing visibility and enabled behavior remains unchanged.
-6. The results view toggle and item actions are on the left; `Previous`, the page indicator, and `Next` are on the right at normal width and wrap without clipping at narrow width.
+6. The results view toggle and item actions are on the left; `Previous`, the page indicator, and `Next` are together on the right at normal width and on a separate right-aligned row at narrow width.
 7. The tree and flat-list columns have visibly consistent horizontal and vertical breathing room, and the existing conditional columns still appear at their current breakpoints.
 8. The prototype's spatial hierarchy is matched without adding the privilege pill, a new target chip, visual polish, or changing the scan menu.
 
