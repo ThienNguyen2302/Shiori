@@ -81,9 +81,9 @@ filter/scan row so its controls do not crowd the filters.
 
 `draw_results_toolbar` becomes a split row.
 
-- **Left:** the `Folder Tree` / `Flat List` view toggle, a separator, and the item
-  actions `Open`, `Open with...`, `Open containing folder`, and
-  `Rescan selected folder`.
+- **Left:** the `Folder Tree` / `Flat List` view toggle. The item actions
+  `Open`, `Open with...`, `Open containing folder`, and
+  `Rescan selected folder` moved to the right-click menu on file names in both views.
 - **Right:** `Previous`, the `page_summary` label, and `Next`. The separator
   before `Previous` is removed. Pagination uses one inner `horizontal` group so
   its three controls stay together when the toolbar wraps at narrow widths. Its

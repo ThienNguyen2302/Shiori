@@ -28,6 +28,10 @@ const ERROR_COLOR: egui::Color32 = theme::ERROR;
 const SPLIT_ROW_MIN_WIDTH: f32 = 760.0;
 const SCAN_GROUP_WIDTH: f32 = 320.0;
 const RESULTS_PAGINATION_WIDTH: f32 = 300.0;
+const SEARCH_MIN_WIDTH: f32 = 200.0;
+const SEARCH_MAX_WIDTH: f32 = 280.0;
+// Approximate width of the non-search filter controls, so the search field can grow into the rest.
+const FILTER_CONTROLS_RESERVED_WIDTH: f32 = 560.0;
 const CONSENT_COPY: &str = "Shiori indexes file metadata locally on this device only. \
 It never uploads files or index data. It does not move, modify, copy, or delete your \
 original files; indexed originals remain unchanged.";
@@ -810,6 +814,11 @@ impl ApplicationState {
                 self.selection = self
                     .results
                     .iter()
+                    .chain(
+                        self.folder_child_pages
+                            .values()
+                            .flat_map(|page| page.entries.iter()),
+                    )
                     .find(|entry| same_path(&entry.full_path, &path))
                     .cloned();
             }
@@ -2067,13 +2076,15 @@ fn draw_split_row(
     add_left: impl FnOnce(&mut egui::Ui, &mut Vec<ApplicationAction>),
     add_right: impl FnOnce(&mut egui::Ui, &mut Vec<ApplicationAction>),
 ) {
+    let row_height = ui.spacing().interact_size.y;
+
     if ui.available_width() < SPLIT_ROW_MIN_WIDTH {
         ui.vertical(|ui| {
             add_left(ui, actions);
             let row_width = ui.available_width();
             ui.allocate_ui_with_layout(
-                egui::vec2(row_width, 0.0),
-                egui::Layout::right_to_left(egui::Align::Center),
+                egui::vec2(row_width, row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
                 |ui| add_right(ui, actions),
             );
         });
@@ -2086,9 +2097,11 @@ fn draw_split_row(
         ui.allocate_ui(egui::vec2(left_width, 0.0), |ui| {
             ui.horizontal_wrapped(|ui| add_left(ui, actions));
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            add_right(ui, actions);
-        });
+        ui.allocate_ui_with_layout(
+            egui::vec2(right_width, row_height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| add_right(ui, actions),
+        );
     });
 }
 
@@ -2100,11 +2113,13 @@ fn draw_filter_controls(
     let mut search = state.search.clone();
     let mut year = state.month_year.clone();
     let mut month = state.month_number.clone();
+    let search_width = (ui.available_width() - FILTER_CONTROLS_RESERVED_WIDTH)
+        .clamp(SEARCH_MIN_WIDTH, SEARCH_MAX_WIDTH);
     ui.horizontal_wrapped(|ui| {
         if ui
             .add(
                 egui::TextEdit::singleline(&mut search)
-                    .desired_width(200.0)
+                    .desired_width(search_width)
                     .hint_text("Name, extension, or path"),
             )
             .changed()
@@ -2396,41 +2411,6 @@ fn draw_results_toolbar(
                         actions.push(ApplicationAction::SetResultsView(view));
                     }
                 }
-
-                ui.separator();
-                let can_open = state.selection.is_some() && !state.scan_controls_disabled();
-                if ui
-                    .add_enabled(can_open, egui::Button::new("Open"))
-                    .on_hover_text(
-                        "Open with the default app; falls back to Open with… if none is set.",
-                    )
-                    .clicked()
-                {
-                    actions.push(ApplicationAction::OpenSelectedFile);
-                }
-                if ui
-                    .add_enabled(can_open, egui::Button::new("Open with…"))
-                    .clicked()
-                {
-                    actions.push(ApplicationAction::OpenSelectedWith);
-                }
-                if ui
-                    .add_enabled(can_open, egui::Button::new("Open containing folder"))
-                    .clicked()
-                {
-                    actions.push(ApplicationAction::OpenSelectedFolder);
-                }
-                if ui
-                    .add_enabled(
-                        state.selection.is_some()
-                            && !state.scan_controls_disabled()
-                            && state.pending_scan_target.is_none(),
-                        egui::Button::new("Rescan selected folder"),
-                    )
-                    .clicked()
-                {
-                    actions.push(ApplicationAction::RequestFolderRescan);
-                }
             });
         },
         |ui, actions| {
@@ -2646,28 +2626,57 @@ fn draw_file_name_cell(
         if response.clicked() {
             actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
         }
+        if response.secondary_clicked() && !state.result_selected(entry) {
+            actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
+        }
         if response.double_clicked() {
             actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
             actions.push(ApplicationAction::OpenSelectedFile);
         }
         response.context_menu(|ui| {
-            let enabled = !state.is_busy();
-            for (label, action) in [
-                ("Open", ApplicationAction::OpenSelectedFile),
-                ("Open with…", ApplicationAction::OpenSelectedWith),
-                (
-                    "Open containing folder",
-                    ApplicationAction::OpenSelectedFolder,
-                ),
-            ] {
-                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                    actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
-                    actions.push(action);
-                    ui.close_menu();
-                }
-            }
+            draw_item_actions_menu(ui, entry, state, actions);
         });
     });
+}
+
+fn draw_item_actions_menu(
+    ui: &mut egui::Ui,
+    entry: &Entry,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    let can_act = state.result_selected(entry) && !state.scan_controls_disabled();
+    let can_rescan = can_act && state.pending_scan_target.is_none();
+    let mut choose = |action: ApplicationAction, ui: &mut egui::Ui| {
+        actions.push(action);
+        ui.close_menu();
+    };
+
+    if ui
+        .add_enabled(can_act, egui::Button::new("Open"))
+        .on_hover_text("Open with the default app; falls back to Open with… if none is set.")
+        .clicked()
+    {
+        choose(ApplicationAction::OpenSelectedFile, ui);
+    }
+    if ui
+        .add_enabled(can_act, egui::Button::new("Open with…"))
+        .clicked()
+    {
+        choose(ApplicationAction::OpenSelectedWith, ui);
+    }
+    if ui
+        .add_enabled(can_act, egui::Button::new("Open containing folder"))
+        .clicked()
+    {
+        choose(ApplicationAction::OpenSelectedFolder, ui);
+    }
+    if ui
+        .add_enabled(can_rescan, egui::Button::new("Rescan selected folder"))
+        .clicked()
+    {
+        choose(ApplicationAction::RequestFolderRescan, ui);
+    }
 }
 
 fn draw_metadata_cells(ui: &mut egui::Ui, entry: &Entry, show_size: bool, show_details: bool) {
@@ -3563,6 +3572,29 @@ mod tests {
         assert!(state
             .status_message
             .contains("existing index entries were preserved"));
+    }
+
+    #[test]
+    fn selecting_a_loaded_tree_file_outside_the_results_page() {
+        let mut state = initialized_state(Mode::Media);
+        let page_entry = entry(r"C:\Photos\page.jpg", Mode::Media, Category::Image);
+        let tree_entry = entry(r"C:\Photos\Trip\tree.jpg", Mode::Media, Category::Image);
+        state.reduce(ApplicationAction::PageLoaded(QueryPage {
+            entries: vec![page_entry],
+            total: 2,
+        }));
+        state.store_folder_child_page(
+            &tree_entry.parent_folder,
+            0,
+            QueryPage {
+                entries: vec![tree_entry.clone()],
+                total: 1,
+            },
+        );
+
+        state.reduce(ApplicationAction::SelectResult(tree_entry.full_path.clone()));
+
+        assert_eq!(state.selection, Some(tree_entry));
     }
 
     fn state_with_selected_photo() -> (ApplicationState, Entry) {
