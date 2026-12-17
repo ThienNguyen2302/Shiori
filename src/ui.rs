@@ -2184,22 +2184,48 @@ fn draw_filter_controls(
                 }
             });
 
-        ui.label("Month");
-        let year_changed = ui
-            .add(
-                egui::TextEdit::singleline(&mut year)
-                    .desired_width(44.0)
-                    .hint_text("YYYY"),
+        let label_width: f32 = ["Month", "-"]
+            .into_iter()
+            .map(|text| {
+                egui::WidgetText::from(text)
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::FontSelection::Default,
+                    )
+                    .size()
+                    .x
+            })
+            .sum();
+        // The two text edits each have four points of margin on either side.
+        let month_group_width =
+            label_width + 44.0 + 30.0 + 16.0 + 3.0 * ui.spacing().item_spacing.x;
+        let (year_changed, month_changed) = ui
+            .allocate_ui_with_layout(
+                egui::vec2(month_group_width, ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label("Month");
+                    let year_changed = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut year)
+                                .desired_width(44.0)
+                                .hint_text("YYYY"),
+                        )
+                        .changed();
+                    ui.label("-");
+                    let month_changed = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut month)
+                                .desired_width(30.0)
+                                .hint_text("MM"),
+                        )
+                        .changed();
+                    (year_changed, month_changed)
+                },
             )
-            .changed();
-        ui.label("-");
-        let month_changed = ui
-            .add(
-                egui::TextEdit::singleline(&mut month)
-                    .desired_width(30.0)
-                    .hint_text("MM"),
-            )
-            .changed();
+            .inner;
         if year_changed || month_changed {
             actions.push(ApplicationAction::SetMonthFilter { year, month });
         }
@@ -2231,6 +2257,7 @@ fn draw_scan_group(
             let items =
                 scan_menu::scan_menu_items(&state.scan_target, state.scan_controls_disabled());
             ui.add_enabled_ui(!state.scan_controls_disabled(), |ui| {
+                ui.spacing_mut().button_padding.x += 6.0;
                 ui.menu_button("Scan ▾", |ui| {
                     ui.set_min_width(280.0);
                     for item in &items {
