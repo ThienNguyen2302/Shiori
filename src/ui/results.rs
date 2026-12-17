@@ -66,6 +66,9 @@ pub(super) fn draw_results(
     }
 
     egui::ScrollArea::both()
+        .id_salt("scanned_results")
+        .max_height(ui.available_height())
+        .min_scrolled_height(0.0)
         .auto_shrink([false, false])
         .show(ui, |ui| match state.results_view {
             ResultsView::FolderTree => draw_folder_tree(ui, state, actions),

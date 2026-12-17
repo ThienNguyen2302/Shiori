@@ -172,3 +172,77 @@ fn elevated_scan_retains_exact_unicode_request_scopes() {
             if scopes == &vec![ScanScope::Recursive(path)]
     ));
 }
+
+#[test]
+fn wheel_scrolling_keeps_controls_and_results_independent() {
+    fn text_position(output: &egui::FullOutput, text: &str) -> egui::Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.job.text == text => Some(shape.pos),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing visible text: {text}"))
+    }
+
+    for scroll_results in [false, true] {
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        let mut state = initialized_state(Mode::Media);
+        state.results_view = ResultsView::FlatList;
+        state.month_filter_error = Some("Invalid month\n".repeat(20));
+        state.results = (0..60)
+            .map(|index| {
+                let path = std::env::temp_dir().join(format!("file_{index:03}.jpg"));
+                entry(path.to_str().unwrap(), Mode::Media, Category::Image)
+            })
+            .collect();
+
+        let frame = |events| {
+            context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        super::draw_main(ui, &state, &mut Vec::new());
+                    });
+                },
+            )
+        };
+        for _ in 0..4 {
+            let _ = frame(Vec::new());
+        }
+        let before = frame(Vec::new());
+        let controls_before = text_position(&before, "All folders");
+        let results_before = text_position(&before, "file_004.jpg");
+        let pointer = if scroll_results {
+            results_before
+        } else {
+            controls_before
+        } + egui::vec2(5.0, 5.0);
+        let _ = frame(vec![egui::Event::PointerMoved(pointer)]);
+        let _ = frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -20.0),
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let after = frame(Vec::new());
+        let controls_after = text_position(&after, "All folders");
+        let results_after = text_position(&after, "file_004.jpg");
+
+        if scroll_results {
+            assert!(results_after.y < results_before.y);
+            assert!((controls_after.y - controls_before.y).abs() < 0.5);
+        } else {
+            assert!(controls_after.y < controls_before.y);
+            assert!((results_after.y - results_before.y).abs() < 0.5);
+        }
+    }
+}

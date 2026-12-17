@@ -17,6 +17,7 @@ pub(super) fn draw_main(
             .clamp(56.0, 210.0)
             .min(ui.available_height());
         egui::ScrollArea::vertical()
+            .id_salt("scan_controls")
             .max_height(control_height)
             .auto_shrink([false, true])
             .show(ui, |ui| {
