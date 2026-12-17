@@ -27,10 +27,13 @@ fn render(
 }
 
 fn text_position(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
-    output.shapes.iter().find_map(|clipped| match &clipped.shape {
-        egui::Shape::Text(shape) if shape.galley.job.text == text => Some(shape.pos),
-        _ => None,
-    })
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) if shape.galley.job.text == text => Some(shape.pos),
+            _ => None,
+        })
 }
 
 #[test]
@@ -48,7 +51,10 @@ fn header_shows_target_and_hides_caption_at_narrow_width() {
     )));
     let wide_title = text_position(&wide, "Shiori").unwrap();
     let wide_target = text_position(&wide, "All available drives").unwrap();
-    assert!((wide_title.y - wide_target.y).abs() < 12.0);
+    assert!(
+        (wide_title.y - wide_target.y).abs() < 12.0,
+        "wide title at {wide_title:?}, target at {wide_target:?}"
+    );
 
     let (narrow, _) = render(&context, &state, true, 440.0, vec![]);
     assert!(text_position(&narrow, "Active scan target:").is_none());
@@ -84,8 +90,7 @@ fn header_mode_click_dispatches_only_when_enabled() {
         let mut state = initialized_state(Mode::Media);
         state.scan_start_pending = disabled;
         let (output, _) = render(&context, &state, true, 1280.0, vec![]);
-        let docs = text_position(&output, "Docs").expect("Docs is visible")
-            + egui::vec2(4.0, 4.0);
+        let docs = text_position(&output, "Docs").expect("Docs is visible") + egui::vec2(4.0, 4.0);
         let _ = render(
             &context,
             &state,

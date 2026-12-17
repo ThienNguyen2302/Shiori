@@ -327,7 +327,7 @@ impl eframe::App for App {
                         egui::pos2(rect.left() - 16.0, rect.bottom() + 9.0),
                         egui::pos2(rect.right() + 16.0, rect.bottom() + 9.0),
                     ],
-                    egui::Stroke::new(1.0, egui::Color32::from_rgb(226, 232, 240)),
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(226, 232, 240)),
                 );
             });
         egui::TopBottomPanel::bottom("shiori_status_bar").show(context, |ui| {
