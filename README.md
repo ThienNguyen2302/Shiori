@@ -146,6 +146,20 @@ Run a single test by name:
 cargo test classify_extension
 ```
 
+## Optional source-length hook
+
+Enable the repository's pre-commit hook once per clone:
+
+```powershell
+git config core.hooksPath .githooks
+```
+
+The hook checks staged Rust files under `src/`. It warns above 500 lines
+and blocks files above 800 lines. Existing files already above 800 lines
+may be committed only if they do not grow; they still produce a warning.
+Split oversized files into cohesive modules. In an emergency, bypass the
+hook with `git commit --no-verify`.
+
 ## Using Shiori
 
 The window has a compact top bar (Media/Docs mode switch), wrapped filter and
