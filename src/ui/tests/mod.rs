@@ -15,6 +15,8 @@ use super::{
     ApplicationEffect, ApplicationState, ResultsView, ScanKind, PAGE_SIZE,
 };
 
+mod header;
+
 fn drives() -> Vec<PathBuf> {
     vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")]
 }

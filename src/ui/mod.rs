@@ -313,11 +313,23 @@ impl eframe::App for App {
         let mut actions = Vec::new();
         let started = self.startup_error.is_none();
 
-        egui::TopBottomPanel::top("shiori_top_bar").show(context, |ui| {
-            ui.add_space(4.0);
-            draw_top_bar(ui, &self.state, started, &mut actions);
-            ui.add_space(2.0);
-        });
+        egui::TopBottomPanel::top("shiori_top_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::WHITE)
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(context, |ui| {
+                draw_top_bar(ui, &self.state, started, &mut actions);
+                let rect = ui.min_rect();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left() - 16.0, rect.bottom() + 9.0),
+                        egui::pos2(rect.right() + 16.0, rect.bottom() + 9.0),
+                    ],
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(226, 232, 240)),
+                );
+            });
         egui::TopBottomPanel::bottom("shiori_status_bar").show(context, |ui| {
             draw_status_bar(
                 ui,

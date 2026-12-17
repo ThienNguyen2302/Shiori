@@ -561,7 +561,7 @@ fn query_searches_filters_and_pages_stably_with_mode_isolation() {
     assert_eq!(index.query(search).unwrap().total, 1);
 
     let mut search = QueryFilter::new(Mode::Media);
-    search.search = Some("Mp4".to_owned());
+    search.search = Some(".Mp4".to_owned());
     assert_eq!(index.query(search).unwrap().total, 1);
 
     let mut search = QueryFilter::new(Mode::Media);

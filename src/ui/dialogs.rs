@@ -1,6 +1,6 @@
 use super::{
     mode_label, ActiveJob, AdminStatus, ApplicationAction, ApplicationState, Mode, ScanScope,
-    CONSENT_COPY, ERROR_COLOR,
+    ScanTarget, CONSENT_COPY, ERROR_COLOR,
 };
 
 pub(super) fn draw_top_bar(
@@ -9,24 +9,170 @@ pub(super) fn draw_top_bar(
     show_modes: bool,
     actions: &mut Vec<ApplicationAction>,
 ) {
+    let wide = ui.input(|input| input.screen_rect.width() >= 640.0);
+    let target = match &state.scan_target {
+        ScanTarget::All => "All available drives".to_owned(),
+        ScanTarget::Custom(path) => path.display().to_string(),
+    };
+    let shortened = shorten_header_target(&target);
+    let chip_width = (ui
+        .painter()
+        .layout_no_wrap(
+            shortened.clone(),
+            egui::FontId::monospace(11.0),
+            egui::Color32::WHITE,
+        )
+        .size()
+        .x
+        + 18.0)
+        .min(260.0);
+    let caption_width = if wide {
+        ui.painter()
+            .layout_no_wrap(
+                "Active scan target:".to_owned(),
+                egui::FontId::proportional(11.0),
+                egui::Color32::WHITE,
+            )
+            .size()
+            .x
+            + 8.0
+    } else {
+        0.0
+    };
+    let group_width = chip_width + caption_width;
+
     ui.horizontal_wrapped(|ui| {
-        ui.heading("Shiori");
-        if show_modes {
-            ui.separator();
-            for mode in [Mode::Media, Mode::Docs] {
-                if ui
-                    .add_enabled_ui(!state.scan_controls_disabled(), |ui| {
-                        ui.selectable_label(state.active_mode == mode, mode_label(mode))
-                    })
-                    .inner
-                    .clicked()
-                {
-                    actions.push(ApplicationAction::SwitchMode(mode));
+        ui.spacing_mut().item_spacing = egui::vec2(12.0, 8.0);
+        let available_width = ui.available_width();
+        let controls_width = if show_modes && wide {
+            (available_width - group_width - ui.spacing().item_spacing.x).max(0.0)
+        } else {
+            available_width
+        };
+        ui.allocate_ui_with_layout(
+            egui::vec2(controls_width, 28.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                draw_header_icon(ui);
+                ui.label(egui::RichText::new("Shiori").size(16.0).strong());
+                if show_modes {
+                    ui.separator();
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(241, 245, 249))
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgb(226, 232, 240),
+                        ))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
+                                ui.style_mut().text_styles.insert(
+                                    egui::TextStyle::Button,
+                                    egui::FontId::proportional(12.0),
+                                );
+                                ui.visuals_mut().selection.bg_fill = crate::theme::ACCENT;
+                                ui.visuals_mut().selection.stroke =
+                                    egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+                                for mode in [Mode::Media, Mode::Docs] {
+                                    if ui
+                                        .add_enabled_ui(!state.scan_controls_disabled(), |ui| {
+                                            ui.selectable_label(
+                                                state.active_mode == mode,
+                                                mode_label(mode),
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        actions.push(ApplicationAction::SwitchMode(mode));
+                                    }
+                                }
+                            });
+                        });
                 }
-            }
+                draw_admin_status(ui, &state.admin_status);
+            },
+        );
+
+        if show_modes {
+            ui.allocate_ui_with_layout(
+                egui::vec2(group_width, 28.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    if wide {
+                        ui.label(
+                            egui::RichText::new("Active scan target:")
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                        );
+                    }
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(241, 245, 249))
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgb(226, 232, 240),
+                        ))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.add_sized(
+                                [chip_width - 18.0, 18.0],
+                                egui::Label::new(
+                                    egui::RichText::new(&shortened)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(51, 65, 85)),
+                                )
+                                .truncate(),
+                            );
+                        })
+                        .response
+                        .on_hover_text(&target);
+                },
+            );
         }
-        draw_admin_status(ui, &state.admin_status);
     });
+}
+
+fn shorten_header_target(target: &str) -> String {
+    let count = target.chars().count();
+    if count <= 34 {
+        return target.to_owned();
+    }
+    let start: String = target.chars().take(16).collect();
+    let end: String = target.chars().skip(count - 16).collect();
+    format!("{start}…{end}")
+}
+
+fn draw_header_icon(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 8.0, egui::Color32::from_rgb(15, 23, 42));
+    let p = rect.min + egui::vec2(6.0, 6.0);
+    let stroke = egui::Stroke::new(1.4_f32, egui::Color32::WHITE);
+    ui.painter().line_segment(
+        [p + egui::vec2(3.0, 2.0), p + egui::vec2(14.0, 2.0)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [p + egui::vec2(14.0, 2.0), p + egui::vec2(14.0, 15.0)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [p + egui::vec2(3.0, 2.0), p + egui::vec2(3.0, 14.0)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [p + egui::vec2(3.0, 11.0), p + egui::vec2(14.0, 11.0)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [p + egui::vec2(3.0, 14.0), p + egui::vec2(14.0, 15.0)],
+        stroke,
+    );
 }
 
 pub(super) fn draw_scan_confirmation(
@@ -169,17 +315,42 @@ pub(super) fn draw_missing_file_notice(
 }
 
 fn draw_admin_status(ui: &mut egui::Ui, status: &AdminStatus) {
-    match status {
-        AdminStatus::Elevated => {
-            ui.colored_label(egui::Color32::from_rgb(40, 140, 70), status.label());
-        }
-        AdminStatus::Standard => {
-            ui.label(status.label());
-        }
-        AdminStatus::Unknown(message) => {
-            ui.colored_label(ERROR_COLOR, status.label())
-                .on_hover_text(message.as_str());
-        }
+    let (fill, border, text, dot) = match status {
+        AdminStatus::Elevated => (
+            egui::Color32::from_rgb(236, 253, 245),
+            egui::Color32::from_rgb(167, 243, 208),
+            egui::Color32::from_rgb(4, 120, 87),
+            egui::Color32::from_rgb(16, 185, 129),
+        ),
+        AdminStatus::Standard => (
+            egui::Color32::from_rgb(241, 245, 249),
+            egui::Color32::from_rgb(226, 232, 240),
+            egui::Color32::from_rgb(71, 85, 105),
+            egui::Color32::from_rgb(148, 163, 184),
+        ),
+        AdminStatus::Unknown(_) => (
+            egui::Color32::from_rgb(254, 242, 242),
+            egui::Color32::from_rgb(254, 202, 202),
+            ERROR_COLOR,
+            ERROR_COLOR,
+        ),
+    };
+    let response = egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0_f32, border))
+        .corner_radius(egui::CornerRadius::same(20))
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 3.0, dot);
+                ui.label(egui::RichText::new(status.label()).size(12.0).color(text));
+            });
+        })
+        .response;
+    if let AdminStatus::Unknown(message) = status {
+        response.on_hover_text(message.as_str());
     }
 }
 
