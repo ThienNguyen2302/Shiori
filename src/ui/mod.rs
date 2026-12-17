@@ -3619,7 +3619,9 @@ mod tests {
             },
         );
 
-        state.reduce(ApplicationAction::SelectResult(tree_entry.full_path.clone()));
+        state.reduce(ApplicationAction::SelectResult(
+            tree_entry.full_path.clone(),
+        ));
 
         assert_eq!(state.selection, Some(tree_entry));
     }
