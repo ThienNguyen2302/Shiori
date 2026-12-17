@@ -29,15 +29,15 @@ mod state;
 mod workflows;
 
 use controls::{draw_main, draw_split_row};
+#[cfg(test)]
+use dialogs::scan_popup_close_action;
 use dialogs::{
     draw_missing_file_notice, draw_scan_confirmation, draw_scan_progress_popup, draw_setup,
     draw_status_bar, draw_top_bar, draw_warnings, page_summary,
 };
 #[cfg(test)]
-use dialogs::scan_popup_close_action;
-use results::{draw_results, draw_results_toolbar};
-#[cfg(test)]
 use results::compact_folder_chain;
+use results::{draw_results, draw_results_toolbar};
 
 const PAGE_SIZE: u32 = 100;
 const MAX_MESSAGES_PER_FRAME: usize = 256;

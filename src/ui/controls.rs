@@ -1,11 +1,16 @@
 use super::{
     category_label, draw_results, draw_results_toolbar, draw_warnings, mode_label, same_path,
     scan_menu, theme, ActiveJob, ApplicationAction, ApplicationState, Category, Mode, RepairAction,
-    ScanKind, ScanMenuAction, ScanMenuItem, ScanTarget, ERROR_COLOR, FILTER_CONTROLS_RESERVED_WIDTH,
-    SCAN_GROUP_WIDTH, SEARCH_MAX_WIDTH, SEARCH_MIN_WIDTH, SPLIT_ROW_MIN_WIDTH,
+    ScanKind, ScanMenuAction, ScanMenuItem, ScanTarget, ERROR_COLOR,
+    FILTER_CONTROLS_RESERVED_WIDTH, SCAN_GROUP_WIDTH, SEARCH_MAX_WIDTH, SEARCH_MIN_WIDTH,
+    SPLIT_ROW_MIN_WIDTH,
 };
 
-pub(super) fn draw_main(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<ApplicationAction>) {
+pub(super) fn draw_main(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         let control_height = (ui.available_height() * 0.42)

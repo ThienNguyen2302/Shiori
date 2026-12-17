@@ -51,7 +51,11 @@ pub(super) fn draw_results_toolbar(
     );
 }
 
-pub(super) fn draw_results(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<ApplicationAction>) {
+pub(super) fn draw_results(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
     if state.results.is_empty() {
         ui.label(if state.mode_scanned(state.active_mode) {
             "No indexed results match the current filters."

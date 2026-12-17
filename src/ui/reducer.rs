@@ -367,5 +367,4 @@ impl ApplicationState {
             }
         }
     }
-
 }

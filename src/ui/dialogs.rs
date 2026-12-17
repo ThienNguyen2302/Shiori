@@ -252,7 +252,11 @@ pub(super) fn draw_warnings(ui: &mut egui::Ui, state: &ApplicationState) {
     );
 }
 
-pub(super) fn draw_setup(ui: &mut egui::Ui, state: &ApplicationState, actions: &mut Vec<ApplicationAction>) {
+pub(super) fn draw_setup(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
     ui.heading("First-run setup");
     ui.label(CONSENT_COPY);
     ui.separator();

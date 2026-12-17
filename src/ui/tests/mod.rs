@@ -11,8 +11,8 @@ use crate::scanner::{Category, Entry, Mode, ScanEvent, ScanRequest, ScanResult, 
 use crate::folder_tree::build_folder_tree;
 
 use super::{
-    compact_folder_chain, scan_popup_close_action, ActiveJob, AdminStatus, App,
-    ApplicationAction, ApplicationEffect, ApplicationState, ResultsView, ScanKind, PAGE_SIZE,
+    compact_folder_chain, scan_popup_close_action, ActiveJob, AdminStatus, App, ApplicationAction,
+    ApplicationEffect, ApplicationState, ResultsView, ScanKind, PAGE_SIZE,
 };
 
 fn drives() -> Vec<PathBuf> {

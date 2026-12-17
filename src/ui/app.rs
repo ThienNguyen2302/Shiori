@@ -1,7 +1,7 @@
 use super::{
     available_drive_roots, current_user_sid, is_uac_cancelled, mpsc, new_scan_handoff_token,
-    relaunch_as_admin, same_path, spawn_repair, spawn_scan_and_reconcile, thread, ActiveJob,
-    AdminStatus, App, ApplicationAction, ApplicationEffect, ApplicationState, Arc, AtomicBool,
+    relaunch_as_admin, same_path, spawn_repair, spawn_scan_and_reconcile, thread, AdminStatus,
+    App, ApplicationAction, ApplicationEffect, ApplicationState, Arc, AtomicBool,
     Index, Mode, Ordering, Path, PathBuf, QueryPage, RepairOutcome, RepairRequest, ScanEvent,
     ScanKind, ScanRequest, ScanScope, ScanTarget, StartupState, TryRecvError,
     MAX_MESSAGES_PER_FRAME,
