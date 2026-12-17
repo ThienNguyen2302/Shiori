@@ -1,0 +1,113 @@
+use super::*;
+
+fn render(
+    context: &egui::Context,
+    state: &ApplicationState,
+    started: bool,
+    width: f32,
+    events: Vec<egui::Event>,
+) -> (egui::FullOutput, Vec<ApplicationAction>) {
+    let mut actions = Vec::new();
+    let output = context.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 300.0),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                super::super::draw_top_bar(ui, state, started, &mut actions);
+            });
+        },
+    );
+    (output, actions)
+}
+
+fn text_position(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+    output.shapes.iter().find_map(|clipped| match &clipped.shape {
+        egui::Shape::Text(shape) if shape.galley.job.text == text => Some(shape.pos),
+        _ => None,
+    })
+}
+
+#[test]
+fn header_shows_target_and_hides_caption_at_narrow_width() {
+    let context = egui::Context::default();
+    crate::theme::apply(&context);
+    let state = initialized_state(Mode::Media);
+
+    let (wide, _) = render(&context, &state, true, 1280.0, vec![]);
+    assert!(text_position(&wide, "Active scan target:").is_some());
+    assert!(text_position(&wide, "All available drives").is_some());
+    assert!(wide.shapes.iter().any(|clipped| matches!(
+        &clipped.shape,
+        egui::Shape::Rect(rect) if rect.fill == crate::theme::ACCENT
+    )));
+    let wide_title = text_position(&wide, "Shiori").unwrap();
+    let wide_target = text_position(&wide, "All available drives").unwrap();
+    assert!((wide_title.y - wide_target.y).abs() < 12.0);
+
+    let (narrow, _) = render(&context, &state, true, 440.0, vec![]);
+    assert!(text_position(&narrow, "Active scan target:").is_none());
+    assert!(text_position(&narrow, "All available drives").is_some());
+    let narrow_title = text_position(&narrow, "Shiori").unwrap();
+    let narrow_target = text_position(&narrow, "All available drives").unwrap();
+    assert!(narrow_target.y > narrow_title.y + 12.0);
+
+    let (failed, _) = render(&context, &state, false, 1280.0, vec![]);
+    assert!(text_position(&failed, "Active scan target:").is_none());
+    assert!(text_position(&failed, "All available drives").is_none());
+}
+
+#[test]
+fn header_shortens_long_unicode_target_without_changing_state() {
+    let context = egui::Context::default();
+    crate::theme::apply(&context);
+    let mut state = initialized_state(Mode::Media);
+    let path = PathBuf::from(format!("C:\\{}\\終端.jpg", "長".repeat(40)));
+    state.scan_target = ScanTarget::Custom(path.clone());
+    let shortened = format!("C:\\{}…{}\\終端.jpg", "長".repeat(13), "長".repeat(9));
+
+    let (output, _) = render(&context, &state, true, 1280.0, vec![]);
+    assert!(text_position(&output, &shortened).is_some());
+    assert_eq!(state.scan_target, ScanTarget::Custom(path));
+}
+
+#[test]
+fn header_mode_click_dispatches_only_when_enabled() {
+    for disabled in [false, true] {
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        let mut state = initialized_state(Mode::Media);
+        state.scan_start_pending = disabled;
+        let (output, _) = render(&context, &state, true, 1280.0, vec![]);
+        let docs = text_position(&output, "Docs").expect("Docs is visible")
+            + egui::vec2(4.0, 4.0);
+        let _ = render(
+            &context,
+            &state,
+            true,
+            1280.0,
+            vec![egui::Event::PointerMoved(docs)],
+        );
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: docs,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render(&context, &state, true, 1280.0, vec![pointer(true)]);
+        let (_, actions) = render(&context, &state, true, 1280.0, vec![pointer(false)]);
+        if disabled {
+            assert!(actions.is_empty());
+        } else {
+            assert!(matches!(
+                actions.as_slice(),
+                [ApplicationAction::SwitchMode(Mode::Docs)]
+            ));
+        }
+    }
+}
