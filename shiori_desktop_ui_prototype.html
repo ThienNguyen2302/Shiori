@@ -68,74 +68,6 @@
   </style>
 </head>
 <body class="min-h-screen py-5 px-3 sm:px-6 text-slate-900 antialiased selection:bg-sky-200 selection:text-slate-900">
-  <!-- Outer Prototype Workbench Controls -->
-  <div class="max-w-[1360px] mx-auto mb-4">
-    <div class="bg-white/95 backdrop-blur border border-slate-200/90 rounded-xl shadow-sm px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-      <div class="flex flex-wrap items-center gap-2">
-        <span class="text-xs font-semibold uppercase tracking-wider text-slate-500 mr-1">Viewport Width:</span>
-        <button
-          id="preset-1280"
-          type="button"
-          onclick="setViewportWidth(1280)"
-          class="preset-btn px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition cursor-pointer"
-        >
-          Desktop 1280px
-        </button>
-        <button
-          id="preset-920"
-          type="button"
-          onclick="setViewportWidth(920)"
-          class="preset-btn px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition cursor-pointer"
-        >
-          Split 920px
-        </button>
-        <button
-          id="preset-660"
-          type="button"
-          onclick="setViewportWidth(660)"
-          class="preset-btn px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition cursor-pointer"
-        >
-          Narrow 660px
-        </button>
-        <span id="width-readout" class="ml-1 text-xs font-medium text-slate-500 tabular-nums">1280px</span>
-      </div>
-
-      <div class="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          onclick="togglePrivilege()"
-          class="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100 transition cursor-pointer"
-          title="Toggle between Standard user and Administrator"
-        >
-          Role: <span id="priv-toggle-label" class="font-semibold">Administrator</span>
-        </button>
-        <button
-          type="button"
-          onclick="demoMergeSiblingFolder()"
-          class="px-3 py-1.5 text-xs font-medium rounded-lg border border-sky-200 bg-sky-50 text-sky-800 hover:bg-sky-100 transition cursor-pointer"
-          title="Scan C:\Users\HP\Pictures and merge under C:\ without resetting existing indexed nodes"
-        >
-          Demo Merge C:\…\Pictures
-        </button>
-        <button
-          type="button"
-          onclick="demoMergeNestedFolder()"
-          class="px-3 py-1.5 text-xs font-medium rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 transition cursor-pointer"
-          title="Scan nested C:\Users\HP\OneDrive\Desktop\Games\shadPS4\saves and merge into shared ancestors"
-        >
-          Demo Nested …\saves
-        </button>
-        <button
-          type="button"
-          onclick="openProgressDemo()"
-          class="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 transition cursor-pointer"
-        >
-          Progress Modal
-        </button>
-      </div>
-    </div>
-  </div>
-
   <!-- Resizable Desktop Window Shell -->
   <div class="w-full overflow-x-auto pb-4">
     <div
@@ -287,7 +219,7 @@
             </button>
           </div>
 
-          <!-- Grouped Scan + Rescan Controls (Kept Adjacent Together) -->
+          <!-- Grouped Scan dropdown: Rescan, All available drives, Choose folder -->
           <div id="scan-action-group" class="relative inline-flex items-center gap-2 bg-slate-100 border border-slate-200/90 rounded-xl px-2 py-1 shrink-0">
             <!-- Bounded Current Target Readout (Hover for full path) -->
             <span
@@ -321,6 +253,18 @@
                 class="hidden absolute right-0 mt-1.5 w-72 bg-white border border-slate-200 rounded-xl shadow-xl py-1.5 z-30"
               >
                 <button
+                  id="rescan-btn"
+                  type="button"
+                  onclick="requestRescanCurrentTarget()"
+                  class="w-full text-left px-3.5 py-2.5 hover:bg-sky-50 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-transparent flex flex-col gap-0.5 transition cursor-pointer"
+                >
+                  <span id="rescan-label" class="text-xs font-semibold text-slate-900 truncate">Rescan current target</span>
+                  <span id="rescan-hint" class="text-[11px] text-slate-500 truncate">Re-scan only the current target; never widens to All</span>
+                </button>
+
+                <div class="my-1 border-t border-slate-100"></div>
+
+                <button
                   type="button"
                   onclick="requestScanForTarget('All available drives', ['C:\\', 'D:\\'], true)"
                   class="w-full text-left px-3.5 py-2.5 hover:bg-sky-50 flex flex-col gap-0.5 transition cursor-pointer"
@@ -341,23 +285,6 @@
                 </button>
               </div>
             </div>
-
-            <!-- Direct Rescan Button (Strictly re-scans current target only) -->
-            <button
-              id="rescan-btn"
-              type="button"
-              onclick="requestRescanCurrentTarget()"
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-white border border-slate-300 text-slate-800 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
-              title="Re-scan only the current target (no elevation toggle here; never widens to All)"
-            >
-              <svg class="w-3.5 h-3.5 text-slate-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
-                <path d="M21 3v5h-5" />
-                <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
-                <path d="M8 16H3v5" />
-              </svg>
-              <span>Rescan</span>
-            </button>
           </div>
         </div>
       </section>
@@ -928,41 +855,9 @@
       render();
     }
 
-    function setViewportWidth(px) {
-      state.width = px;
-      const win = document.getElementById('shiori-window');
-      win.style.width = `${px}px`;
-      document.getElementById('width-readout').textContent = `${px}px`;
-
-      document.querySelectorAll('.preset-btn').forEach((btn) => {
-        btn.classList.remove('bg-slate-900', 'text-white', 'border-slate-900');
-        btn.classList.add('bg-white', 'text-slate-700', 'border-slate-300');
-      });
-
-      const activeId = px === 1280 ? 'preset-1280' : px === 920 ? 'preset-920' : 'preset-660';
-      const activeBtn = document.getElementById(activeId);
-      if (activeBtn) {
-        activeBtn.classList.remove('bg-white', 'text-slate-700', 'border-slate-300');
-        activeBtn.classList.add('bg-slate-900', 'text-white', 'border-slate-900');
-      }
-      render();
-    }
 
     function setMode(mode) {
       state.mode = mode;
-      render();
-    }
-
-    function togglePrivilege() {
-      state.privilege = state.privilege === 'Administrator' ? 'Standard user' : 'Administrator';
-      setStatusNotice(
-        `Role switched to ${state.privilege}. ${
-          state.privilege === 'Standard user'
-            ? 'Starting a scan will now open Confirm scan (Full Scan (Administrator) / Standard Scan / Cancel).'
-            : 'Starting a scan will now begin immediately without confirmation.'
-        }`,
-        false
-      );
       render();
     }
 
@@ -1111,22 +1006,6 @@
       }
 
       beginActiveScan(pending.label, pending.scopes, 'Standard Scan');
-    }
-
-    function demoMergeSiblingFolder() {
-      confirmPickedTarget('C:\\Users\\HP\\Pictures', ['C:\\Users\\HP\\Pictures'], true);
-    }
-
-    function demoMergeNestedFolder() {
-      confirmPickedTarget(
-        'C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\saves',
-        ['C:\\Users\\HP\\OneDrive\\Desktop\\Games\\shadPS4\\saves'],
-        true
-      );
-    }
-
-    function openProgressDemo() {
-      beginActiveScan(state.scanTarget.label, state.scanTarget.scopes, state.privilege);
     }
 
     function beginActiveScan(targetLabel, scopes, runKind) {
@@ -1475,9 +1354,7 @@
       const privBadge = document.getElementById('privilege-badge');
       const privDot = document.getElementById('privilege-dot');
       const privText = document.getElementById('privilege-text');
-      const privToggleLabel = document.getElementById('priv-toggle-label');
       privText.textContent = state.privilege;
-      privToggleLabel.textContent = state.privilege;
 
       if (state.privilege === 'Administrator') {
         privBadge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border bg-emerald-50 text-emerald-700 border-emerald-200 shrink-0 transition';
@@ -1496,8 +1373,16 @@
       chipTarget.textContent = truncateMiddle(state.scanTarget.label, 22);
       chipTarget.title = state.scanTarget.label;
 
-      // Scan menu visibility
+      // Scan menu visibility and Rescan item state
       document.getElementById('scan-dropdown-menu').classList.toggle('hidden', !state.menuOpen);
+      const rescanReady = state.scanTarget.valid && state.scanTarget.scopes.length > 0;
+      document.getElementById('rescan-btn').disabled = !rescanReady;
+      document.getElementById('rescan-label').textContent = rescanReady
+        ? `Rescan "${baseNameOf(state.scanTarget.label)}"`
+        : 'Rescan current target';
+      document.getElementById('rescan-hint').textContent = rescanReady
+        ? state.scanTarget.label
+        : 'No valid scan target';
 
       // View mode buttons
       const treeBtn = document.getElementById('view-tree');
@@ -1665,7 +1550,6 @@
       }
     });
 
-    setViewportWidth(1280);
     render();
   </script>
 </body>

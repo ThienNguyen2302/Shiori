@@ -1,5 +1,11 @@
 # Scan Flow UX Revision Design
 
+> **Revision (2026-12-14):** The scan toolbar now has one `Scan ▾` dropdown.
+> `Rescan current target` appears first for custom targets, followed by
+> `All available drives` and `Choose a folder/drive…`. The standalone Rescan
+> button and any statement that Rescan remains immediately beside Scan are
+> superseded by [Prototype Visual Alignment](./2026-12-14-prototype-visual-alignment-design.md).
+
 ## Status and relationship to the integration design
 
 This revision refines the scan controls, scan lifecycle feedback, and responsive
