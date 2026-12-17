@@ -11,7 +11,7 @@ Add a guideline to `Agent.md`: target roughly 200-400 lines for cohesive
 source files. Treat roughly 500-600 lines as a signal to split cohesive
 submodules when adding significant responsibilities. Avoid adding unrelated
 logic to large files. Any split must preserve existing behavior, public and
-crate module paths, and scan, elevation, indexing, and filtering invariants.
+crate module paths, and scan, elevation, indexing, and filtering invariants.Q
 
 ## Hook and checker
 

@@ -41,9 +41,13 @@ web application, or content viewer.
   `ShellExecuteW`, shows the Open With chooser via
   `rundll32.exe shell32.dll,OpenAs_RunDLL`, and selects files with
   `explorer.exe /select`. Tests inject a `RepairLauncher` instead.
-- `ui/mod.rs`: egui state, worker channels, scan-target picker and confirmation,
-  scan handoff, filters, folder tree/flat list views, repair notices, and
-  native UI.
+- `ui/mod.rs`: public UI types, shared state and egui update.
+- `ui/state.rs`, `ui/reducer.rs`, `ui/workflows.rs`: state helpers, action
+  handling, and scan/repair workflows.
+- `ui/app.rs`: startup, effects, worker channels, and database refresh.
+- `ui/dialogs.rs`, `ui/controls.rs`, `ui/results.rs`: dialogs, controls,
+  status, and folder tree/flat list rendering.
+- `ui/tests/`: existing UI unit tests and shared fixtures.
 - `ui/scan_menu.rs`: scan menu model and available actions.
 - `ui/theme.rs`: egui theme and visual styling.
 
@@ -52,6 +56,11 @@ the per-user database. Ordinary application startup never starts a scan.
 
 ## Change discipline
 
+- Target roughly 200-400 lines for cohesive source files. At roughly 500-600
+  lines, consider splitting cohesive submodules when adding significant
+  responsibilities instead of piling unrelated logic into large files.
+  Preserve behavior, public and crate module paths, and scan, elevation,
+  indexing, and filtering invariants.
 - Keep configuration and database data under the OS user data directory.
 - Start scans only after explicit user action; validate same-user elevated
   handoffs and saved consent before continuing.
