@@ -70,4 +70,61 @@ fn scan_group_width_is_measured_for_the_next_frame() {
         .data(|data| data.get_temp::<f32>(egui::Id::new("scan_group_natural_width")))
         .expect("the scan group stores its measured width");
     assert!(width > 0.0, "measured width was {width}");
+    assert!(
+        width < 200.0,
+        "the scan group should measure only the Scan button, got {width}"
+    );
+}
+
+const SEARCH_PLACEHOLDER: &str = "Name, extension, or path";
+
+fn input_frame_rects(output: &egui::FullOutput) -> Vec<egui::Rect> {
+    output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(shape)
+                if shape.fill == controls_style::WHITE
+                    && shape.stroke.color == controls_style::SLATE_300 =>
+            {
+                Some(shape.rect)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn placeholder_right_edge(output: &egui::FullOutput, text: &str) -> Option<f32> {
+    output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) if shape.galley.job.text == text => {
+                Some(shape.pos.x + shape.galley.rect.width())
+            }
+            _ => None,
+        })
+        .next()
+}
+
+#[test]
+fn search_placeholder_fits_inside_its_frame_at_each_width() {
+    for width in [1280.0_f32, 900.0, 440.0] {
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        let state = initialized_state(Mode::Media);
+
+        let (output, _) = render(&context, &state, width, vec![]);
+        let search_frame = input_frame_rects(&output)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("search frame is drawn at width {width}"));
+        let right = placeholder_right_edge(&output, SEARCH_PLACEHOLDER)
+            .unwrap_or_else(|| panic!("placeholder is drawn at width {width}"));
+        assert!(
+            right <= search_frame.right(),
+            "placeholder ends at {right} but the search frame ends at {} (width {width})",
+            search_frame.right()
+        );
+    }
 }
