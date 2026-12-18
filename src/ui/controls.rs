@@ -46,6 +46,7 @@ fn draw_scan_filter_bar(
         |ui, actions| draw_filter_controls(ui, state, actions),
         |ui, actions| draw_scan_group(ui, state, actions),
     );
+    ui.add_space(controls_style::SECTION_GAP);
     draw_folder_scope_strip(ui, state, actions);
     if let Some(error) = &state.month_filter_error {
         ui.colored_label(ERROR_COLOR, error.as_str());
@@ -99,6 +100,8 @@ fn draw_filter_controls(
     let search_width = (ui.available_width() - FILTER_CONTROLS_RESERVED_WIDTH)
         .clamp(SEARCH_MIN_WIDTH, SEARCH_MAX_WIDTH);
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing =
+            egui::vec2(controls_style::GROUP_GAP, controls_style::GROUP_GAP);
         let search_response = controls_style::input_frame()
             .show(ui, |ui| {
                 ui.set_width(search_width - 2.0 * f32::from(controls_style::SEARCH_PADDING_X));
@@ -124,29 +127,32 @@ fn draw_filter_controls(
             Mode::Media => &[Category::Image, Category::Video],
             Mode::Docs => &[Category::Document],
         };
-        ui.label(egui::RichText::new("Type").color(controls_style::SLATE_500));
-        egui::ComboBox::from_id_salt("Type")
-            .selected_text(state.category_filter.map(category_label).unwrap_or("All"))
-            .width(78.0)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(state.category_filter.is_none(), "All")
-                    .clicked()
-                {
-                    actions.push(ApplicationAction::SetCategory(None));
-                }
-                for category in categories {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = controls_style::FIELD_GAP;
+            ui.label(egui::RichText::new("Type").color(controls_style::SLATE_500));
+            egui::ComboBox::from_id_salt("Type")
+                .selected_text(state.category_filter.map(category_label).unwrap_or("All"))
+                .width(78.0)
+                .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(
-                            state.category_filter == Some(*category),
-                            category_label(*category),
-                        )
+                        .selectable_label(state.category_filter.is_none(), "All")
                         .clicked()
                     {
-                        actions.push(ApplicationAction::SetCategory(Some(*category)));
+                        actions.push(ApplicationAction::SetCategory(None));
                     }
-                }
-            });
+                    for category in categories {
+                        if ui
+                            .selectable_label(
+                                state.category_filter == Some(*category),
+                                category_label(*category),
+                            )
+                            .clicked()
+                        {
+                            actions.push(ApplicationAction::SetCategory(Some(*category)));
+                        }
+                    }
+                });
+        });
 
         let drives = state.filter_drives();
         let selected_drive = state
@@ -154,30 +160,33 @@ fn draw_filter_controls(
             .as_ref()
             .map(|drive| drive.display().to_string())
             .unwrap_or_else(|| "All drives".to_owned());
-        ui.label(egui::RichText::new("Drive").color(controls_style::SLATE_500));
-        egui::ComboBox::from_id_salt("Drive")
-            .selected_text(selected_drive)
-            .width(84.0)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(state.drive_filter.is_none(), "All drives")
-                    .clicked()
-                {
-                    actions.push(ApplicationAction::SetDriveFilter(None));
-                }
-                for drive in drives {
-                    let selected = state
-                        .drive_filter
-                        .as_ref()
-                        .is_some_and(|filter| same_path(filter, &drive));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = controls_style::FIELD_GAP;
+            ui.label(egui::RichText::new("Drive").color(controls_style::SLATE_500));
+            egui::ComboBox::from_id_salt("Drive")
+                .selected_text(selected_drive)
+                .width(84.0)
+                .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(selected, drive.display().to_string())
+                        .selectable_label(state.drive_filter.is_none(), "All drives")
                         .clicked()
                     {
-                        actions.push(ApplicationAction::SetDriveFilter(Some(drive)));
+                        actions.push(ApplicationAction::SetDriveFilter(None));
                     }
-                }
-            });
+                    for drive in drives {
+                        let selected = state
+                            .drive_filter
+                            .as_ref()
+                            .is_some_and(|filter| same_path(filter, &drive));
+                        if ui
+                            .selectable_label(selected, drive.display().to_string())
+                            .clicked()
+                        {
+                            actions.push(ApplicationAction::SetDriveFilter(Some(drive)));
+                        }
+                    }
+                });
+        });
 
         let (year_changed, month_changed) = ui
             .horizontal(|ui| {
