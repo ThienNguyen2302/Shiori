@@ -220,7 +220,7 @@ fn wheel_scrolling_keeps_controls_and_results_independent() {
             let _ = frame(Vec::new());
         }
         let before = frame(Vec::new());
-        let controls_before = text_position(&before, "All folders");
+        let controls_before = text_position(&before, "Name, extension, or path");
         let results_before = text_position(&before, "file_004.jpg");
         let pointer = if scroll_results {
             results_before
@@ -234,7 +234,7 @@ fn wheel_scrolling_keeps_controls_and_results_independent() {
             modifiers: egui::Modifiers::NONE,
         }]);
         let after = frame(Vec::new());
-        let controls_after = text_position(&after, "All folders");
+        let controls_after = text_position(&after, "Name, extension, or path");
         let results_after = text_position(&after, "file_004.jpg");
 
         if scroll_results {
