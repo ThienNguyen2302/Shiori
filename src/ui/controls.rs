@@ -99,6 +99,7 @@ fn draw_filter_controls(
     let mut month = state.month_number.clone();
     let search_width = (ui.available_width() - FILTER_CONTROLS_RESERVED_WIDTH)
         .clamp(SEARCH_MIN_WIDTH, SEARCH_MAX_WIDTH);
+    ui.set_max_width(ui.available_width());
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing =
             egui::vec2(controls_style::GROUP_GAP, controls_style::GROUP_GAP);

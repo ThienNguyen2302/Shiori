@@ -128,3 +128,28 @@ fn search_placeholder_fits_inside_its_frame_at_each_width() {
         );
     }
 }
+
+#[test]
+fn filter_controls_do_not_clip_at_the_right_edge() {
+    for width in [1280.0_f32, 900.0, 760.0, 440.0] {
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        let state = initialized_state(Mode::Media);
+
+        let (output, _) = render(&context, &state, width, vec![]);
+        let rightmost_frame = input_frame_rects(&output)
+            .iter()
+            .map(|rect| rect.right())
+            .fold(f32::MIN, f32::max);
+        assert!(
+            rightmost_frame <= width,
+            "an input frame ends at {rightmost_frame}, past the window width {width}"
+        );
+        let clear_right = placeholder_right_edge(&output, "Clear all filters")
+            .unwrap_or_else(|| panic!("Clear all filters is drawn at width {width}"));
+        assert!(
+            clear_right <= width,
+            "Clear all filters ends at {clear_right}, past the window width {width}"
+        );
+    }
+}
