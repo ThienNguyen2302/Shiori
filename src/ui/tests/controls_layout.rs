@@ -60,22 +60,6 @@ fn filter_labels_sit_left_of_their_controls() {
 }
 
 #[test]
-fn target_chip_is_shown_only_at_768_and_wider() {
-    let context = egui::Context::default();
-    crate::theme::apply(&context);
-    let mut state = initialized_state(Mode::Media);
-    state.scan_target = ScanTarget::Custom(PathBuf::from(r"C:\Photos\Summer"));
-
-    // The first frame stores the measured scan group width for the next frame.
-    render(&context, &state, 1280.0, vec![]);
-    let (wide, _) = render(&context, &state, 1280.0, vec![]);
-    let (narrow, _) = render(&context, &state, 440.0, vec![]);
-
-    assert_eq!(text_positions(&wide, r"C:\Photos\Summer").len(), 1);
-    assert_eq!(text_positions(&narrow, r"C:\Photos\Summer").len(), 0);
-}
-
-#[test]
 fn scan_group_width_is_measured_for_the_next_frame() {
     let context = egui::Context::default();
     crate::theme::apply(&context);

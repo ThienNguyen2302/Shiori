@@ -48,7 +48,7 @@ const TREE_INDENT: f32 = 16.0;
 const ERROR_COLOR: egui::Color32 = theme::ERROR;
 const SPLIT_ROW_MIN_WIDTH: f32 = 760.0;
 // Used until the scan group has been measured in a previous frame.
-const SCAN_GROUP_DEFAULT_WIDTH: f32 = 320.0;
+const SCAN_GROUP_DEFAULT_WIDTH: f32 = 120.0;
 const RESULTS_PAGINATION_WIDTH: f32 = 300.0;
 const SEARCH_MIN_WIDTH: f32 = 165.0;
 const SEARCH_MAX_WIDTH: f32 = 235.0;

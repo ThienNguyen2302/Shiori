@@ -1,9 +1,8 @@
 use super::{
     category_label, draw_results, draw_results_toolbar, draw_warnings, mode_label, same_path,
     scan_menu, theme, ActiveJob, ApplicationAction, ApplicationState, Category, Mode, RepairAction,
-    ScanKind, ScanMenuAction, ScanMenuItem, ERROR_COLOR,
-    FILTER_CONTROLS_RESERVED_WIDTH, SCAN_GROUP_DEFAULT_WIDTH, SEARCH_MAX_WIDTH, SEARCH_MIN_WIDTH,
-    SPLIT_ROW_MIN_WIDTH,
+    ScanKind, ScanMenuAction, ScanMenuItem, ERROR_COLOR, FILTER_CONTROLS_RESERVED_WIDTH,
+    SCAN_GROUP_DEFAULT_WIDTH, SEARCH_MAX_WIDTH, SEARCH_MIN_WIDTH, SPLIT_ROW_MIN_WIDTH,
 };
 use super::{controls_style, icons};
 
@@ -100,25 +99,23 @@ fn draw_filter_controls(
     let search_width = (ui.available_width() - FILTER_CONTROLS_RESERVED_WIDTH)
         .clamp(SEARCH_MIN_WIDTH, SEARCH_MAX_WIDTH);
     ui.horizontal_wrapped(|ui| {
-        let search_response = ui.add(
-            egui::TextEdit::singleline(&mut search)
-                .desired_width(search_width)
-                .margin(egui::Margin {
-                    left: 26,
-                    right: 4,
-                    top: 2,
-                    bottom: 2,
+        let search_response = controls_style::search_frame()
+            .show(ui, |ui| {
+                ui.set_width(search_width - 2.0 * f32::from(controls_style::SEARCH_PADDING_X));
+                ui.horizontal(|ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    icons::paint_magnifier(ui.painter(), icon_rect, controls_style::SLATE_500);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut search)
+                            .frame(false)
+                            .desired_width(ui.available_width())
+                            .hint_text("Name, extension, or path"),
+                    )
                 })
-                .hint_text("Name, extension, or path"),
-        );
-        let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(
-                search_response.rect.left() + 13.0,
-                search_response.rect.center().y,
-            ),
-            egui::vec2(14.0, 14.0),
-        );
-        icons::paint_magnifier(ui.painter(), icon_rect, controls_style::SLATE_500);
+                .inner
+            })
+            .inner;
         if search_response.changed() {
             actions.push(ApplicationAction::SetSearch(search));
         }
@@ -234,7 +231,9 @@ fn draw_filter_controls(
             widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, controls_style::SLATE_200);
             widgets.hovered.weak_bg_fill = controls_style::SLATE_100;
             widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, controls_style::SLATE_200);
-            if ui.button("Clear all filters").clicked() {
+            let clear_button =
+                egui::Button::new("Clear all filters").wrap_mode(egui::TextWrapMode::Extend);
+            if ui.add(clear_button).clicked() {
                 actions.push(ApplicationAction::ClearFilters);
             }
         });
@@ -256,60 +255,39 @@ fn draw_scan_group(
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    let target_text = controls_style::target_chip_text(&state.scan_target);
-    let frame_response = controls_style::scan_group_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            if controls_style::target_chip_visible(ui.ctx().screen_rect().width()) {
-                controls_style::target_chip_frame().show(ui, |ui| {
-                    ui.add_sized(
-                        [153.0, ui.spacing().interact_size.y],
-                        egui::Label::new(
-                            egui::RichText::new(target_text.as_str())
-                                .font(egui::FontId::monospace(11.0)),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(target_text.as_str());
-                });
-            }
-
-            theme::primary_scope(ui, |ui| {
-                let items =
-                    scan_menu::scan_menu_items(&state.scan_target, state.scan_controls_disabled());
-                ui.add_enabled_ui(!state.scan_controls_disabled(), |ui| {
-                    ui.scope(|ui| {
-                        ui.spacing_mut().button_padding = egui::vec2(30.0, 5.0);
-                        let button = ui.menu_button("Scan", |ui| {
-                            ui.set_min_width(288.0);
-                            for item in &items {
-                                if draw_scan_menu_item(ui, item) {
-                                    actions.push(scan_menu_action(item.action));
-                                    ui.close_menu();
-                                }
+    let group_response = ui.horizontal(|ui| {
+        theme::primary_scope(ui, |ui| {
+            let items =
+                scan_menu::scan_menu_items(&state.scan_target, state.scan_controls_disabled());
+            ui.add_enabled_ui(!state.scan_controls_disabled(), |ui| {
+                ui.scope(|ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(30.0, 5.0);
+                    let button = ui.menu_button("Scan", |ui| {
+                        ui.set_min_width(288.0);
+                        for item in &items {
+                            if draw_scan_menu_item(ui, item) {
+                                actions.push(scan_menu_action(item.action));
+                                ui.close_menu();
                             }
-                        });
-                        let rect = button.response.rect;
-                        let play_rect = egui::Rect::from_center_size(
-                            egui::pos2(rect.left() + 14.0, rect.center().y),
-                            egui::vec2(12.0, 12.0),
-                        );
-                        let chevron_rect = egui::Rect::from_center_size(
-                            egui::pos2(rect.right() - 14.0, rect.center().y),
-                            egui::vec2(10.0, 10.0),
-                        );
-                        icons::paint_play(ui.painter(), play_rect, controls_style::WHITE);
-                        icons::paint_chevron_down(
-                            ui.painter(),
-                            chevron_rect,
-                            controls_style::WHITE,
-                        );
+                        }
                     });
+                    let rect = button.response.rect;
+                    let play_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.left() + 14.0, rect.center().y),
+                        egui::vec2(12.0, 12.0),
+                    );
+                    let chevron_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.right() - 14.0, rect.center().y),
+                        egui::vec2(10.0, 10.0),
+                    );
+                    icons::paint_play(ui.painter(), play_rect, controls_style::WHITE);
+                    icons::paint_chevron_down(ui.painter(), chevron_rect, controls_style::WHITE);
                 });
             });
         });
     });
     ui.ctx().data_mut(|data| {
-        data.insert_temp(scan_group_width_id(), frame_response.response.rect.width());
+        data.insert_temp(scan_group_width_id(), group_response.response.rect.width());
     });
 }
 
@@ -319,16 +297,21 @@ fn draw_folder_scope_strip(
     actions: &mut Vec<ApplicationAction>,
 ) {
     ui.horizontal_wrapped(|ui| {
-        let folder_label = state
-            .parent_filter
-            .as_deref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "All folders".to_owned());
+        let (folder_label, folder_tooltip) = match state.parent_filter.as_deref() {
+            Some(path) => (
+                path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                ),
+                path.display().to_string(),
+            ),
+            None => ("All folders".to_owned(), "All folders".to_owned()),
+        };
         ui.add_sized(
             [150.0, ui.spacing().interact_size.y],
-            egui::Label::new(folder_label.clone()).truncate(),
+            egui::Label::new(folder_label).truncate(),
         )
-        .on_hover_text(folder_label);
+        .on_hover_text(folder_tooltip);
 
         if ui
             .add_enabled(
