@@ -2,9 +2,10 @@ use super::{
     category_label, draw_results, draw_results_toolbar, draw_warnings, mode_label, same_path,
     scan_menu, theme, ActiveJob, ApplicationAction, ApplicationState, Category, Mode, RepairAction,
     ScanKind, ScanMenuAction, ScanMenuItem, ScanTarget, ERROR_COLOR,
-    FILTER_CONTROLS_RESERVED_WIDTH, SCAN_GROUP_WIDTH, SEARCH_MAX_WIDTH, SEARCH_MIN_WIDTH,
+    FILTER_CONTROLS_RESERVED_WIDTH, SCAN_GROUP_DEFAULT_WIDTH, SEARCH_MAX_WIDTH, SEARCH_MIN_WIDTH,
     SPLIT_ROW_MIN_WIDTH,
 };
+use super::{controls_style, icons};
 
 pub(super) fn draw_main(
     ui: &mut egui::Ui,
@@ -42,7 +43,7 @@ fn draw_scan_filter_bar(
     draw_split_row(
         ui,
         actions,
-        SCAN_GROUP_WIDTH,
+        scan_group_width(ui),
         |ui, actions| draw_filter_controls(ui, state, actions),
         |ui, actions| draw_scan_group(ui, state, actions),
     );
@@ -99,14 +100,26 @@ fn draw_filter_controls(
     let search_width = (ui.available_width() - FILTER_CONTROLS_RESERVED_WIDTH)
         .clamp(SEARCH_MIN_WIDTH, SEARCH_MAX_WIDTH);
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut search)
-                    .desired_width(search_width)
-                    .hint_text("Name, extension, or path"),
-            )
-            .changed()
-        {
+        let search_response = ui.add(
+            egui::TextEdit::singleline(&mut search)
+                .desired_width(search_width)
+                .margin(egui::Margin {
+                    left: 26,
+                    right: 4,
+                    top: 2,
+                    bottom: 2,
+                })
+                .hint_text("Name, extension, or path"),
+        );
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(
+                search_response.rect.left() + 13.0,
+                search_response.rect.center().y,
+            ),
+            egui::vec2(14.0, 14.0),
+        );
+        icons::paint_magnifier(ui.painter(), icon_rect, controls_style::SLATE_500);
+        if search_response.changed() {
             actions.push(ApplicationAction::SetSearch(search));
         }
 
@@ -114,7 +127,8 @@ fn draw_filter_controls(
             Mode::Media => &[Category::Image, Category::Video],
             Mode::Docs => &[Category::Document],
         };
-        egui::ComboBox::from_label("Type")
+        ui.label(egui::RichText::new("Type").color(controls_style::SLATE_500));
+        egui::ComboBox::from_id_salt("Type")
             .selected_text(state.category_filter.map(category_label).unwrap_or("All"))
             .width(78.0)
             .show_ui(ui, |ui| {
@@ -143,7 +157,8 @@ fn draw_filter_controls(
             .as_ref()
             .map(|drive| drive.display().to_string())
             .unwrap_or_else(|| "All drives".to_owned());
-        egui::ComboBox::from_label("Drive")
+        ui.label(egui::RichText::new("Drive").color(controls_style::SLATE_500));
+        egui::ComboBox::from_id_salt("Drive")
             .selected_text(selected_drive)
             .width(84.0)
             .show_ui(ui, |ui| {
@@ -181,27 +196,27 @@ fn draw_filter_controls(
                     .x
             })
             .sum();
-        // The two text edits each have four points of margin on either side.
+        // The two text edits each have margin on either side, so their widths are measured with it.
         let month_group_width =
-            label_width + 44.0 + 30.0 + 16.0 + 3.0 * ui.spacing().item_spacing.x;
+            label_width + 56.0 + 44.0 + 16.0 + 3.0 * ui.spacing().item_spacing.x;
         let (year_changed, month_changed) = ui
             .allocate_ui_with_layout(
                 egui::vec2(month_group_width, ui.spacing().interact_size.y),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.label("Month");
+                    ui.label(egui::RichText::new("Month").color(controls_style::SLATE_500));
                     let year_changed = ui
                         .add(
                             egui::TextEdit::singleline(&mut year)
-                                .desired_width(44.0)
+                                .desired_width(56.0)
                                 .hint_text("YYYY"),
                         )
                         .changed();
-                    ui.label("-");
+                    ui.label(egui::RichText::new("-").color(controls_style::SLATE_500));
                     let month_changed = ui
                         .add(
                             egui::TextEdit::singleline(&mut month)
-                                .desired_width(30.0)
+                                .desired_width(44.0)
                                 .hint_text("MM"),
                         )
                         .changed();
@@ -213,10 +228,27 @@ fn draw_filter_controls(
             actions.push(ApplicationAction::SetMonthFilter { year, month });
         }
 
-        if ui.button("Clear all filters").clicked() {
-            actions.push(ApplicationAction::ClearFilters);
-        }
+        ui.scope(|ui| {
+            let widgets = &mut ui.style_mut().visuals.widgets;
+            widgets.inactive.weak_bg_fill = controls_style::WHITE;
+            widgets.inactive.bg_stroke = egui::Stroke::new(1.0, controls_style::SLATE_200);
+            widgets.hovered.weak_bg_fill = controls_style::SLATE_100;
+            widgets.hovered.bg_stroke = egui::Stroke::new(1.0, controls_style::SLATE_200);
+            if ui.button("Clear all filters").clicked() {
+                actions.push(ApplicationAction::ClearFilters);
+            }
+        });
     });
+}
+
+fn scan_group_width_id() -> egui::Id {
+    egui::Id::new("scan_group_natural_width")
+}
+
+fn scan_group_width(ui: &egui::Ui) -> f32 {
+    ui.ctx()
+        .data(|data| data.get_temp::<f32>(scan_group_width_id()))
+        .unwrap_or(SCAN_GROUP_DEFAULT_WIDTH)
 }
 
 fn draw_scan_group(
@@ -224,34 +256,60 @@ fn draw_scan_group(
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    ui.horizontal(|ui| {
-        let target_label = match &state.scan_target {
-            ScanTarget::All => "All available drives".to_owned(),
-            ScanTarget::Custom(path) => path.display().to_string(),
-        };
+    let target_text = controls_style::target_chip_text(&state.scan_target);
+    let frame_response = controls_style::scan_group_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if controls_style::target_chip_visible(ui.ctx().screen_rect().width()) {
+                controls_style::target_chip_frame().show(ui, |ui| {
+                    ui.add_sized(
+                        [153.0, ui.spacing().interact_size.y],
+                        egui::Label::new(
+                            egui::RichText::new(target_text.as_str())
+                                .font(egui::FontId::monospace(11.0)),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(target_text.as_str());
+                });
+            }
 
-        ui.add_sized(
-            [150.0, ui.spacing().interact_size.y],
-            egui::Label::new(target_label.clone()).truncate(),
-        )
-        .on_hover_text(target_label.clone());
-
-        theme::primary_scope(ui, |ui| {
-            let items =
-                scan_menu::scan_menu_items(&state.scan_target, state.scan_controls_disabled());
-            ui.add_enabled_ui(!state.scan_controls_disabled(), |ui| {
-                ui.spacing_mut().button_padding.x += 6.0;
-                ui.menu_button("Scan ▾", |ui| {
-                    ui.set_min_width(280.0);
-                    for item in &items {
-                        if draw_scan_menu_item(ui, item) {
-                            actions.push(scan_menu_action(item.action));
-                            ui.close_menu();
-                        }
-                    }
+            theme::primary_scope(ui, |ui| {
+                let items =
+                    scan_menu::scan_menu_items(&state.scan_target, state.scan_controls_disabled());
+                ui.add_enabled_ui(!state.scan_controls_disabled(), |ui| {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(30.0, 5.0);
+                        let button = ui.menu_button("Scan", |ui| {
+                            ui.set_min_width(288.0);
+                            for item in &items {
+                                if draw_scan_menu_item(ui, item) {
+                                    actions.push(scan_menu_action(item.action));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        let rect = button.response.rect;
+                        let play_rect = egui::Rect::from_center_size(
+                            egui::pos2(rect.left() + 14.0, rect.center().y),
+                            egui::vec2(12.0, 12.0),
+                        );
+                        let chevron_rect = egui::Rect::from_center_size(
+                            egui::pos2(rect.right() - 14.0, rect.center().y),
+                            egui::vec2(10.0, 10.0),
+                        );
+                        icons::paint_play(ui.painter(), play_rect, controls_style::WHITE);
+                        icons::paint_chevron_down(
+                            ui.painter(),
+                            chevron_rect,
+                            controls_style::WHITE,
+                        );
+                    });
                 });
             });
         });
+    });
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(scan_group_width_id(), frame_response.response.rect.width());
     });
 }
 
@@ -305,16 +363,39 @@ fn draw_folder_scope_strip(
 }
 
 fn draw_scan_menu_item(ui: &mut egui::Ui, item: &ScanMenuItem) -> bool {
-    let text = match &item.hint {
-        Some(hint) => format!("{}\n{}", item.title, hint),
-        None => item.title.clone(),
-    };
-    let response = ui.add_enabled(
-        item.enabled,
-        egui::Button::new(text)
-            .min_size(egui::vec2(264.0, 36.0))
-            .wrap(),
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &item.title,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(14.0),
+            color: egui::Color32::from_rgb(15, 23, 42),
+            ..Default::default()
+        },
     );
+    if let Some(hint) = &item.hint {
+        job.append(
+            &format!("\n{hint}"),
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(12.0),
+                color: controls_style::SLATE_500,
+                ..Default::default()
+            },
+        );
+    }
+    let response = ui.scope(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        widgets.hovered.weak_bg_fill = controls_style::SKY_50;
+        widgets.hovered.bg_fill = controls_style::SKY_50;
+        ui.add_enabled(
+            item.enabled,
+            egui::Button::new(job)
+                .min_size(egui::vec2(272.0, 36.0))
+                .wrap(),
+        )
+    });
+    let response = response.inner;
     if let Some(hint) = &item.hint {
         response.clone().on_hover_text(hint);
     }

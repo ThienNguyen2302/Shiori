@@ -22,7 +22,9 @@ use crate::theme;
 
 mod app;
 mod controls;
+mod controls_style;
 mod dialogs;
+mod icons;
 mod reducer;
 mod results;
 mod state;
@@ -45,10 +47,11 @@ const MAX_VISIBLE_WARNINGS: usize = 24;
 const TREE_INDENT: f32 = 16.0;
 const ERROR_COLOR: egui::Color32 = theme::ERROR;
 const SPLIT_ROW_MIN_WIDTH: f32 = 760.0;
-const SCAN_GROUP_WIDTH: f32 = 320.0;
+// Used until the scan group has been measured in a previous frame.
+const SCAN_GROUP_DEFAULT_WIDTH: f32 = 320.0;
 const RESULTS_PAGINATION_WIDTH: f32 = 300.0;
-const SEARCH_MIN_WIDTH: f32 = 200.0;
-const SEARCH_MAX_WIDTH: f32 = 280.0;
+const SEARCH_MIN_WIDTH: f32 = 165.0;
+const SEARCH_MAX_WIDTH: f32 = 235.0;
 // Approximate width of the non-search filter controls, so the search field can grow into the rest.
 const FILTER_CONTROLS_RESERVED_WIDTH: f32 = 560.0;
 const CONSENT_COPY: &str = "Shiori indexes file metadata locally on this device only. \
