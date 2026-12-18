@@ -1,7 +1,7 @@
 use super::{
     category_label, draw_results, draw_results_toolbar, draw_warnings, mode_label, same_path,
     scan_menu, theme, ActiveJob, ApplicationAction, ApplicationState, Category, Mode, RepairAction,
-    ScanKind, ScanMenuAction, ScanMenuItem, ScanTarget, ERROR_COLOR,
+    ScanKind, ScanMenuAction, ScanMenuItem, ERROR_COLOR,
     FILTER_CONTROLS_RESERVED_WIDTH, SCAN_GROUP_DEFAULT_WIDTH, SEARCH_MAX_WIDTH, SEARCH_MIN_WIDTH,
     SPLIT_ROW_MIN_WIDTH,
 };
@@ -231,9 +231,9 @@ fn draw_filter_controls(
         ui.scope(|ui| {
             let widgets = &mut ui.style_mut().visuals.widgets;
             widgets.inactive.weak_bg_fill = controls_style::WHITE;
-            widgets.inactive.bg_stroke = egui::Stroke::new(1.0, controls_style::SLATE_200);
+            widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, controls_style::SLATE_200);
             widgets.hovered.weak_bg_fill = controls_style::SLATE_100;
-            widgets.hovered.bg_stroke = egui::Stroke::new(1.0, controls_style::SLATE_200);
+            widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, controls_style::SLATE_200);
             if ui.button("Clear all filters").clicked() {
                 actions.push(ApplicationAction::ClearFilters);
             }

@@ -25,7 +25,7 @@ pub(super) fn target_chip_text(target: &ScanTarget) -> String {
 pub(super) fn scan_group_frame() -> Frame {
     Frame::new()
         .fill(SLATE_100)
-        .stroke(Stroke::new(1.0, SLATE_200))
+        .stroke(Stroke::new(1.0_f32, SLATE_200))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(8, 4))
 }
@@ -33,7 +33,7 @@ pub(super) fn scan_group_frame() -> Frame {
 pub(super) fn target_chip_frame() -> Frame {
     Frame::new()
         .fill(WHITE)
-        .stroke(Stroke::new(1.0, SLATE_200))
+        .stroke(Stroke::new(1.0_f32, SLATE_200))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(6, 2))
 }
