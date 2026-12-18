@@ -97,7 +97,9 @@ fn draw_filter_controls(
     let mut search = state.search.clone();
     let mut year = state.month_year.clone();
     let mut month = state.month_number.clone();
-    let search_width = (ui.available_width() - FILTER_CONTROLS_RESERVED_WIDTH)
+    let available_width = ui.available_width();
+    let narrow_controls = available_width < FILTER_CONTROLS_RESERVED_WIDTH;
+    let search_width = (available_width - FILTER_CONTROLS_RESERVED_WIDTH)
         .clamp(SEARCH_MIN_WIDTH, SEARCH_MAX_WIDTH);
     ui.set_max_width(ui.available_width());
     ui.horizontal_wrapped(|ui| {
@@ -122,6 +124,9 @@ fn draw_filter_controls(
             .inner;
         if search_response.changed() {
             actions.push(ApplicationAction::SetSearch(search));
+        }
+        if narrow_controls {
+            ui.end_row();
         }
 
         let categories: &[Category] = match state.active_mode {
@@ -188,6 +193,9 @@ fn draw_filter_controls(
                     }
                 });
         });
+        if narrow_controls {
+            ui.end_row();
+        }
 
         let (year_changed, month_changed) = ui
             .horizontal(|ui| {
