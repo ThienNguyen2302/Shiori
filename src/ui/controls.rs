@@ -99,7 +99,7 @@ fn draw_filter_controls(
     let search_width = (ui.available_width() - FILTER_CONTROLS_RESERVED_WIDTH)
         .clamp(SEARCH_MIN_WIDTH, SEARCH_MAX_WIDTH);
     ui.horizontal_wrapped(|ui| {
-        let search_response = controls_style::search_frame()
+        let search_response = controls_style::input_frame()
             .show(ui, |ui| {
                 ui.set_width(search_width - 2.0 * f32::from(controls_style::SEARCH_PADDING_X));
                 ui.horizontal(|ui| {
