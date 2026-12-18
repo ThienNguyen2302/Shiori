@@ -325,14 +325,6 @@
               Open
             </button>
             <button
-              id="action-open-with"
-              type="button"
-              onclick="runResultAction('Open with…')"
-              class="px-2.5 py-1 text-xs font-medium rounded-lg border transition cursor-pointer"
-            >
-              Open with…
-            </button>
-            <button
               id="action-open-folder"
               type="button"
               onclick="runResultAction('Open containing folder')"
@@ -1398,7 +1390,7 @@
 
       // Result actions enabled state
       const hasSelection = Boolean(state.selectedItem);
-      ['action-open', 'action-open-with', 'action-open-folder', 'action-rescan-folder'].forEach((id) => {
+      ['action-open', 'action-open-folder', 'action-rescan-folder'].forEach((id) => {
         const btn = document.getElementById(id);
         btn.className = hasSelection
           ? 'px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 transition cursor-pointer'
