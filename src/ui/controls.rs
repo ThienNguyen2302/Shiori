@@ -225,18 +225,13 @@ fn draw_filter_controls(
             actions.push(ApplicationAction::SetMonthFilter { year, month });
         }
 
-        ui.scope(|ui| {
-            let widgets = &mut ui.style_mut().visuals.widgets;
-            widgets.inactive.weak_bg_fill = controls_style::WHITE;
-            widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, controls_style::SLATE_200);
-            widgets.hovered.weak_bg_fill = controls_style::SLATE_100;
-            widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, controls_style::SLATE_200);
-            let clear_button =
-                egui::Button::new("Clear all filters").wrap_mode(egui::TextWrapMode::Extend);
-            if ui.add(clear_button).clicked() {
-                actions.push(ApplicationAction::ClearFilters);
-            }
-        });
+        let clear_button = egui::Button::new("Clear all filters")
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .fill(controls_style::WHITE)
+            .stroke(egui::Stroke::new(1.0_f32, controls_style::SLATE_200));
+        if ui.add(clear_button).clicked() {
+            actions.push(ApplicationAction::ClearFilters);
+        }
     });
 }
 
