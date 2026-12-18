@@ -179,47 +179,37 @@ fn draw_filter_controls(
                 }
             });
 
-        let label_width: f32 = ["Month", "-"]
-            .into_iter()
-            .map(|text| {
-                egui::WidgetText::from(text)
-                    .into_galley(
-                        ui,
-                        Some(egui::TextWrapMode::Extend),
-                        f32::INFINITY,
-                        egui::FontSelection::Default,
-                    )
-                    .size()
-                    .x
-            })
-            .sum();
-        // The two text edits each have margin on either side, so their widths are measured with it.
-        let month_group_width =
-            label_width + 56.0 + 44.0 + 16.0 + 3.0 * ui.spacing().item_spacing.x;
         let (year_changed, month_changed) = ui
-            .allocate_ui_with_layout(
-                egui::vec2(month_group_width, ui.spacing().interact_size.y),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.label(egui::RichText::new("Month").color(controls_style::SLATE_500));
-                    let year_changed = ui
-                        .add(
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = controls_style::FIELD_GAP;
+                ui.label(egui::RichText::new("Month").color(controls_style::SLATE_500));
+                let year_changed = controls_style::input_frame()
+                    .show(ui, |ui| {
+                        ui.add(
                             egui::TextEdit::singleline(&mut year)
-                                .desired_width(56.0)
+                                .frame(false)
+                                .margin(egui::Margin::ZERO)
+                                .desired_width(controls_style::YEAR_INPUT_WIDTH)
                                 .hint_text("YYYY"),
                         )
-                        .changed();
-                    ui.label(egui::RichText::new("-").color(controls_style::SLATE_500));
-                    let month_changed = ui
-                        .add(
+                    })
+                    .inner
+                    .changed();
+                ui.label(egui::RichText::new("-").color(controls_style::SLATE_500));
+                let month_changed = controls_style::input_frame()
+                    .show(ui, |ui| {
+                        ui.add(
                             egui::TextEdit::singleline(&mut month)
-                                .desired_width(44.0)
+                                .frame(false)
+                                .margin(egui::Margin::ZERO)
+                                .desired_width(controls_style::MONTH_INPUT_WIDTH)
                                 .hint_text("MM"),
                         )
-                        .changed();
-                    (year_changed, month_changed)
-                },
-            )
+                    })
+                    .inner
+                    .changed();
+                (year_changed, month_changed)
+            })
             .inner;
         if year_changed || month_changed {
             actions.push(ApplicationAction::SetMonthFilter { year, month });
