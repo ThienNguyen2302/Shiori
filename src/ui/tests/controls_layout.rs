@@ -41,6 +41,201 @@ fn text_position(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
     text_positions(output, text).into_iter().next()
 }
 
+fn render_bar(context: &egui::Context, state: &ApplicationState, width: f32) -> egui::FullOutput {
+    let mut actions = Vec::new();
+    context.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 600.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::theme::card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    super::super::controls::draw_scan_filter_bar(ui, state, &mut actions);
+                });
+            });
+        },
+    )
+}
+
+#[test]
+fn filter_bar_uses_balanced_rows_on_the_first_frame() {
+    let cases: &[(f32, &[&[&str]])] = &[
+        (
+            1280.0,
+            &[&[
+                "Name, extension, or path",
+                "Type",
+                "Drive",
+                "Month",
+                "Clear all filters",
+                "Scan",
+            ]],
+        ),
+        (
+            900.0,
+            &[
+                &["Name, extension, or path", "Type", "Drive", "Month"],
+                &["Clear all filters", "Scan"],
+            ],
+        ),
+        (
+            760.0,
+            &[
+                &["Name, extension, or path"],
+                &["Type", "Drive"],
+                &["Month", "Clear all filters", "Scan"],
+            ],
+        ),
+        (
+            440.0,
+            &[
+                &["Name, extension, or path"],
+                &["Type"],
+                &["Drive"],
+                &["Month"],
+                &["Clear all filters", "Scan"],
+            ],
+        ),
+    ];
+    for (width, rows) in cases {
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        let state = initialized_state(Mode::Media);
+        for _ in 0..2 {
+            let output = render_bar(&context, &state, *width);
+            let mut previous_y = None;
+            for row in *rows {
+                let first = text_position(&output, row[0])
+                    .unwrap_or_else(|| panic!("{} missing at width {width}", row[0]));
+                for label in *row {
+                    let position = text_position(&output, label)
+                        .unwrap_or_else(|| panic!("{label} missing at width {width}"));
+                    assert!(
+                        (position.y - first.y).abs() <= 4.0,
+                        "{label} is not on row {} at width {width}: {position:?} vs {first:?}",
+                        row[0]
+                    );
+                }
+                if let Some(y) = previous_y {
+                    assert!(first.y > y + 8.0, "rows overlap at width {width}");
+                }
+                previous_y = Some(first.y);
+            }
+        }
+    }
+}
+
+fn control_rect(output: &egui::FullOutput, text: &str) -> (egui::Rect, egui::Rect) {
+    let position = text_position(output, text).unwrap_or_else(|| panic!("{text} is drawn"));
+    output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(shape) if shape.rect.contains(position) => {
+                Some((shape.rect, clipped.clip_rect))
+            }
+            _ => None,
+        })
+        .min_by(|(a, _), (b, _)| a.area().total_cmp(&b.area()))
+        .unwrap_or_else(|| panic!("control background for {text} is drawn"))
+}
+
+#[test]
+fn filter_group_controls_fit_within_their_content_clip() {
+    for width in [1280.0_f32, 900.0, 760.0, 440.0] {
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        let state = initialized_state(Mode::Media);
+        for _ in 0..2 {
+            let output = render_bar(&context, &state, width);
+            for label in ["All", "All drives", "Clear all filters", "Scan"] {
+                let (rect, clip) = control_rect(&output, label);
+                assert!(
+                    rect.right() <= clip.right() + 0.5,
+                    "{label} ends at {}, past content clip {} at width {width}",
+                    rect.right(),
+                    clip.right()
+                );
+            }
+            let frames = input_frame_rects(&output);
+            assert_eq!(
+                frames.len(),
+                3,
+                "search and month frames at width {width}"
+            );
+            for frame in &frames {
+                let clip = output
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(shape) if shape.rect == *frame => Some(clipped.clip_rect),
+                        _ => None,
+                    })
+                    .expect("input frame has a clip rectangle");
+                assert!(frame.right() <= clip.right() + 0.5);
+            }
+            assert!(
+                (199.0..=236.0).contains(&frames[0].width()),
+                "search frame width is {} at viewport {width}",
+                frames[0].width()
+            );
+            let (clear, _) = control_rect(&output, "Clear all filters");
+            let (scan, _) = control_rect(&output, "Scan");
+            assert!((clear.center().y - scan.center().y).abs() <= 1.0);
+            assert!((scan.left() - clear.right() - 6.0).abs() <= 1.0);
+        }
+    }
+}
+
+#[test]
+fn paired_filter_rows_use_aligned_equal_width_cells() {
+    let context = egui::Context::default();
+    crate::theme::apply(&context);
+    let state = initialized_state(Mode::Media);
+    let output = render_bar(&context, &state, 760.0);
+    let type_label = text_position(&output, "Type").expect("Type is drawn");
+    let drive_label = text_position(&output, "Drive").expect("Drive is drawn");
+    let month_label = text_position(&output, "Month").expect("Month is drawn");
+    let (clear, _) = control_rect(&output, "Clear all filters");
+    assert!((type_label.x - month_label.x).abs() <= 1.0);
+    assert!((drive_label.x - clear.left()).abs() <= 1.0);
+}
+
+#[test]
+fn stacked_filter_rows_leave_space_before_the_folder_strip() {
+    let context = egui::Context::default();
+    crate::theme::apply(&context);
+    let state = initialized_state(Mode::Media);
+    let output = render_bar(&context, &state, 440.0);
+    let frames = input_frame_rects(&output);
+    let (type_control, _) = control_rect(&output, "All");
+    let (drive_control, _) = control_rect(&output, "All drives");
+    let (clear, _) = control_rect(&output, "Clear all filters");
+    let (scan, _) = control_rect(&output, "Scan");
+    let rows = [
+        frames[0],
+        type_control,
+        drive_control,
+        frames[1],
+        clear.union(scan),
+    ];
+    for pair in rows.windows(2) {
+        assert!(
+            pair[1].top() - pair[0].bottom() >= 7.0,
+            "stacked rows are too close: {:?} and {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    let folder = text_position(&output, "All folders").expect("folder scope is drawn");
+    assert!(folder.y - rows[4].bottom() >= 7.0);
+}
+
 #[test]
 fn filter_labels_sit_left_of_their_controls() {
     let context = egui::Context::default();
@@ -58,23 +253,6 @@ fn filter_labels_sit_left_of_their_controls() {
     let drive_label = text_position(&output, "Drive").expect("Drive label is drawn");
     let drive_value = text_position(&output, "All drives").expect("Drive value is drawn");
     assert!(drive_label.x < drive_value.x);
-}
-
-#[test]
-fn scan_group_width_is_measured_for_the_next_frame() {
-    let context = egui::Context::default();
-    crate::theme::apply(&context);
-    let state = initialized_state(Mode::Media);
-
-    render(&context, &state, 1280.0, vec![]);
-    let width = context
-        .data(|data| data.get_temp::<f32>(egui::Id::new("scan_group_natural_width")))
-        .expect("the scan group stores its measured width");
-    assert!(width > 0.0, "measured width was {width}");
-    assert!(
-        width < 200.0,
-        "the scan group should measure only the Scan button, got {width}"
-    );
 }
 
 const SEARCH_PLACEHOLDER: &str = "Name, extension, or path";
