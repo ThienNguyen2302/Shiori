@@ -145,6 +145,22 @@ fn control_rect(output: &egui::FullOutput, text: &str) -> (egui::Rect, egui::Rec
         .unwrap_or_else(|| panic!("control background for {text} is drawn"))
 }
 
+fn scan_group_rect(output: &egui::FullOutput) -> (egui::Rect, egui::Rect) {
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(shape)
+                if shape.fill == controls_style::SLATE_100
+                    && shape.stroke.color == controls_style::SLATE_200 =>
+            {
+                Some((shape.rect, clipped.clip_rect))
+            }
+            _ => None,
+        })
+        .expect("scan group frame is drawn")
+}
+
 #[test]
 fn filter_group_controls_fit_within_their_content_clip() {
     for width in [1280.0_f32, 900.0, 760.0, 440.0] {
@@ -162,12 +178,10 @@ fn filter_group_controls_fit_within_their_content_clip() {
                     clip.right()
                 );
             }
+            let (scan_group, scan_group_clip) = scan_group_rect(&output);
+            assert!(scan_group.right() <= scan_group_clip.right() + 0.5);
             let frames = input_frame_rects(&output);
-            assert_eq!(
-                frames.len(),
-                3,
-                "search and month frames at width {width}"
-            );
+            assert_eq!(frames.len(), 3, "search and month frames at width {width}");
             for frame in &frames {
                 let clip = output
                     .shapes
@@ -186,8 +200,11 @@ fn filter_group_controls_fit_within_their_content_clip() {
             );
             let (clear, _) = control_rect(&output, "Clear all filters");
             let (scan, _) = control_rect(&output, "Scan");
-            assert!((clear.center().y - scan.center().y).abs() <= 1.0);
-            assert!((scan.left() - clear.right() - 6.0).abs() <= 1.0);
+            assert!(
+                (clear.center().y - scan.center().y).abs() <= 1.0,
+                "Clear and Scan are misaligned at width {width}: {clear:?} vs {scan:?}"
+            );
+            assert!((scan_group.left() - clear.right() - 6.0).abs() <= 1.0);
         }
     }
 }
