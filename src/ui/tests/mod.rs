@@ -15,6 +15,7 @@ use super::{
     ApplicationEffect, ApplicationState, ResultsView, ScanKind, PAGE_SIZE,
 };
 
+mod controls_layout;
 mod header;
 
 fn drives() -> Vec<PathBuf> {

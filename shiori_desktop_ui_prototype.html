@@ -65,6 +65,45 @@
     ::-webkit-scrollbar-thumb:hover {
       background: #94a3b8;
     }
+
+    /* Filter & scan toolbar mirrors the desktop app's split row: side-by-side
+       while the toolbar is wider than 760px, stacked (filters, then scan group)
+       below that. The filter block always wraps inside its own space. */
+    .shiori-filter-toolbar {
+      container-type: inline-size;
+    }
+
+    .shiori-filter-row {
+      display: flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.625rem;
+    }
+
+    .shiori-filter-main {
+      display: flex;
+      flex: 1 1 auto;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      min-width: 0;
+    }
+
+    @container (max-width: 760px) {
+      .shiori-filter-row {
+        flex-direction: column;
+        align-items: stretch;
+      }
+
+      .shiori-filter-main {
+        width: 100%;
+      }
+
+      .shiori-scan-group {
+        align-self: flex-start;
+      }
+    }
   </style>
 </head>
 <body class="min-h-screen py-5 px-3 sm:px-6 text-slate-900 antialiased selection:bg-sky-200 selection:text-slate-900">
@@ -75,7 +114,7 @@
       style="width: 1280px; min-width: 440px; max-width: 100%;"
       class="relative mx-auto bg-[#f8fafc] border border-slate-300/90 rounded-xl shadow-lg overflow-hidden transition-[width] duration-200 ease-out"
     >
-      <!-- 1. TOP BAR -->
+      <!-- 1. TOP BAR · desktop: src/ui/dialogs.rs draw_top_bar -->
       <header class="bg-white border-b border-slate-200/90 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
         <div class="flex items-center gap-3 min-w-0">
           <div class="flex items-center gap-2 shrink-0">
@@ -131,13 +170,13 @@
         </div>
       </header>
 
-      <!-- 2. FILTER & SCAN BAR (horizontal_wrapped + scrollable) -->
-      <section aria-label="Filter and scan toolbar" class="bg-white/95 border-b border-slate-200/90 px-4 py-2.5 max-h-44 overflow-y-auto">
-        <div class="flex flex-wrap items-center justify-between gap-2.5">
-          <!-- Wrapped Filter Controls -->
-          <div class="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-            <!-- Search Input -->
-            <div class="relative min-w-[165px] flex-1 max-w-[235px]">
+      <!-- 2. FILTER & SCAN BAR · desktop: src/ui/controls.rs draw_main (scroll area "scan_controls") → draw_scan_filter_bar → draw_split_row (stacks below SPLIT_ROW_MIN_WIDTH = 760px) -->
+      <section aria-label="Filter and scan toolbar" class="shiori-filter-toolbar bg-white/95 border-b border-slate-200/90 px-4 py-2.5 max-h-44 overflow-y-auto">
+        <div class="shiori-filter-row">
+          <!-- Filter controls · desktop: controls.rs draw_filter_controls -->
+          <div class="shiori-filter-main">
+            <!-- Search input · desktop: draw_filter_controls, width clamped to SEARCH_MIN_WIDTH (200px) – SEARCH_MAX_WIDTH (235px) -->
+            <div class="relative min-w-[200px] flex-1 max-w-[235px]">
               <svg class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <circle cx="11" cy="11" r="8" />
                 <path d="m21 21-4.3-4.3" />
@@ -148,11 +187,11 @@
                 value=""
                 oninput="state.search = this.value; render();"
                 placeholder="Name, extension, or path"
-                class="w-full pl-8 pr-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 transition"
+                class="w-full pl-8 pr-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 transition"
               />
             </div>
 
-            <!-- Type Dropdown -->
+            <!-- Type filter · desktop: draw_filter_controls (Category) -->
             <label class="inline-flex items-center gap-1.5 text-xs text-slate-600 shrink-0">
               <span class="font-medium text-slate-500">Type</span>
               <select
@@ -169,7 +208,7 @@
               </select>
             </label>
 
-            <!-- Drive Dropdown -->
+            <!-- Drive filter · desktop: draw_filter_controls -->
             <label class="inline-flex items-center gap-1.5 text-xs text-slate-600 shrink-0">
               <span class="font-medium text-slate-500">Drive</span>
               <select
@@ -183,8 +222,8 @@
               </select>
             </label>
 
-            <!-- Month Filter (YYYY - MM) -->
-            <div class="inline-flex items-center gap-1 text-xs text-slate-600 shrink-0">
+            <!-- Month filter (YYYY - MM) · desktop: draw_filter_controls, validation shown via state.month_filter_error (draw_scan_filter_bar) -->
+            <div class="inline-flex items-center gap-1.5 text-xs text-slate-600 shrink-0">
               <span class="font-medium text-slate-500 mr-0.5">Month</span>
               <input
                 id="month-year"
@@ -194,7 +233,7 @@
                 placeholder="YYYY"
                 value="2026"
                 oninput="state.monthYear = this.value; render();"
-                class="w-14 px-2 py-1.5 text-xs text-center tabular-nums bg-white border border-slate-300 rounded-lg text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 transition"
+                class="w-14 px-2 py-1.5 text-xs text-center tabular-nums bg-white border border-slate-300 rounded-md text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 transition"
               />
               <span class="text-slate-400 font-medium">-</span>
               <input
@@ -205,11 +244,11 @@
                 placeholder="MM"
                 value="10"
                 oninput="state.monthMm = this.value; render();"
-                class="w-11 px-2 py-1.5 text-xs text-center tabular-nums bg-white border border-slate-300 rounded-lg text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 transition"
+                class="w-11 px-2 py-1.5 text-xs text-center tabular-nums bg-white border border-slate-300 rounded-md text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 transition"
               />
             </div>
 
-            <!-- Clear all filters -->
+            <!-- Clear all filters · desktop: draw_filter_controls (white button, reset to defaults) -->
             <button
               type="button"
               onclick="clearAllFilters()"
@@ -219,18 +258,9 @@
             </button>
           </div>
 
-          <!-- Grouped Scan dropdown: Rescan, All available drives, Choose folder -->
-          <div id="scan-action-group" class="relative inline-flex items-center gap-2 bg-slate-100 border border-slate-200/90 rounded-xl px-2 py-1 shrink-0">
-            <!-- Bounded Current Target Readout (Hover for full path) -->
-            <span
-              id="toolbar-target-chip"
-              title="All available drives"
-              class="hidden md:inline-flex items-center max-w-[165px] px-2 py-1 rounded-md bg-white border border-slate-200/80 font-mono text-[11px] text-slate-700 truncate"
-            >
-              All available drives
-            </span>
-
-            <!-- Scan Dropdown Button -->
+          <!-- Scan group · desktop: controls.rs draw_scan_group (fixed width SCAN_GROUP_DEFAULT_WIDTH = 120px until measured); plain button, no frame or target chip -->
+          <div id="scan-action-group" class="shiori-scan-group relative shrink-0">
+            <!-- Scan menu button · desktop: draw_scan_group menu button (painted play and chevron icons) -->
             <div class="relative">
               <button
                 id="scan-dropdown-btn"
@@ -247,7 +277,7 @@
                 </svg>
               </button>
 
-              <!-- Dropdown Choices: All available drives | Choose a folder/drive… -->
+              <!-- Menu items · desktop: controls.rs draw_scan_menu_item (ScanMenuItem, 272px wide) · Dropdown Choices: All available drives | Choose a folder/drive… -->
               <div
                 id="scan-dropdown-menu"
                 class="hidden absolute right-0 mt-1.5 w-72 bg-white border border-slate-200 rounded-xl shadow-xl py-1.5 z-30"
@@ -289,7 +319,7 @@
         </div>
       </section>
 
-      <!-- 3. RESULTS ACTION & VIEW TOOLBAR -->
+      <!-- 3. RESULTS ACTION & VIEW TOOLBAR · desktop: src/ui/results.rs draw_results_toolbar -->
       <section aria-label="Results actions and pagination" class="bg-slate-50 border-b border-slate-200/90 px-4 py-2 flex flex-wrap items-center justify-between gap-2.5">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           <!-- Folder Tree | Flat List -->
@@ -343,7 +373,7 @@
           </div>
         </div>
 
-        <!-- Pagination -->
+        <!-- Pagination · desktop: results.rs draw_results_toolbar, width RESULTS_PAGINATION_WIDTH (300px) -->
         <div class="flex flex-wrap items-center gap-2 text-xs text-slate-600 tabular-nums shrink-0">
           <button
             id="page-prev"
@@ -365,7 +395,7 @@
         </div>
       </section>
 
-      <!-- MAIN CONTENT: STATUS + DRIVE-ROOTED HIERARCHICAL TREE / FLAT LIST -->
+      <!-- MAIN CONTENT · desktop: src/ui/mod.rs (status bar → dialogs.rs draw_status_bar; controls card → controls.rs draw_main); results card → results.rs draw_results (draw_folder_tree / draw_flat_list) -->
       <main class="p-4 space-y-3">
         <!-- Status Bar -->
         <div
@@ -407,7 +437,7 @@
         </div>
       </main>
 
-      <!-- MODAL A: SIMULATED NATIVE FOLDER / DRIVE PICKER -->
+      <!-- MODAL A: SIMULATED NATIVE FOLDER / DRIVE PICKER · desktop: no in-app modal; the real picker is the native Windows dialog in src/scan/picker.rs (pick_folder) -->
       <div
         id="picker-modal-backdrop"
         class="hidden absolute inset-0 z-40 bg-slate-900/35 backdrop-blur-[1px] flex items-center justify-center p-4"
@@ -513,7 +543,7 @@
         </div>
       </div>
 
-      <!-- MODAL B: CONFIRM SCAN (SHOWN ONLY WHEN STARTING AS STANDARD USER) -->
+      <!-- MODAL B: CONFIRM SCAN (SHOWN ONLY WHEN STARTING AS STANDARD USER) · desktop: dialogs.rs draw_scan_confirmation -->
       <div
         id="confirm-modal-backdrop"
         class="hidden absolute inset-0 z-40 bg-slate-900/35 backdrop-blur-[1px] flex items-center justify-center p-4"
@@ -570,7 +600,7 @@
         </div>
       </div>
 
-      <!-- MODAL C: CANCELLABLE SCAN PROGRESS POPUP -->
+      <!-- MODAL C: CANCELLABLE SCAN PROGRESS POPUP · desktop: dialogs.rs draw_scan_progress_popup -->
       <div
         id="progress-modal-backdrop"
         class="hidden absolute inset-0 z-50 bg-slate-900/35 backdrop-blur-[1px] flex items-center justify-center p-4"
@@ -1360,10 +1390,6 @@
       const headerTarget = document.getElementById('header-target-summary');
       headerTarget.textContent = truncateMiddle(state.scanTarget.label, 34);
       headerTarget.title = state.scanTarget.label;
-
-      const chipTarget = document.getElementById('toolbar-target-chip');
-      chipTarget.textContent = truncateMiddle(state.scanTarget.label, 22);
-      chipTarget.title = state.scanTarget.label;
 
       // Scan menu visibility and Rescan item state
       document.getElementById('scan-dropdown-menu').classList.toggle('hidden', !state.menuOpen);
