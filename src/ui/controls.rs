@@ -1,10 +1,10 @@
 use super::{
     category_label, draw_results, draw_results_toolbar, draw_warnings, mode_label, same_path,
     scan_menu, theme, ActiveJob, ApplicationAction, ApplicationState, Category, Mode, RepairAction,
-    ScanKind, ScanMenuAction, ScanMenuItem, ScanTarget, ERROR_COLOR,
-    FILTER_CONTROLS_RESERVED_WIDTH, SCAN_GROUP_WIDTH, SEARCH_MAX_WIDTH, SEARCH_MIN_WIDTH,
+    ScanKind, ScanMenuAction, ScanMenuItem, ERROR_COLOR, SEARCH_MAX_WIDTH, SEARCH_MIN_WIDTH,
     SPLIT_ROW_MIN_WIDTH,
 };
+use super::{controls_style, icons};
 
 pub(super) fn draw_main(
     ui: &mut egui::Ui,
@@ -34,21 +34,98 @@ pub(super) fn draw_main(
     });
 }
 
-fn draw_scan_filter_bar(
+pub(super) fn draw_scan_filter_bar(
     ui: &mut egui::Ui,
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    draw_split_row(
-        ui,
-        actions,
-        SCAN_GROUP_WIDTH,
-        |ui, actions| draw_filter_controls(ui, state, actions),
-        |ui, actions| draw_scan_group(ui, state, actions),
-    );
+    let widths = [
+        measure_filter_group(ui, state, 0),
+        measure_filter_group(ui, state, 1),
+        measure_filter_group(ui, state, 2),
+        measure_filter_group(ui, state, 3),
+        measure_filter_group(ui, state, 4),
+    ];
+    let rows = filter_rows(ui.available_width(), widths);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing =
+            egui::vec2(controls_style::GROUP_GAP, controls_style::GROUP_GAP);
+        for row in rows {
+            let row_width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                egui::vec2(row_width, 0.0),
+                egui::Layout::left_to_right(egui::Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = controls_style::GROUP_GAP;
+                    let available = ui.available_width();
+                    let paired = row.as_slice() == [1, 2] || row.as_slice() == [3, 4];
+                    for &group in &row {
+                        if paired {
+                            let cell_width = (available - controls_style::GROUP_GAP) / 2.0;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(cell_width, 0.0),
+                                egui::Layout::left_to_right(egui::Align::Min),
+                                |ui| {
+                                    ui.set_min_width(cell_width);
+                                    draw_filter_group(ui, state, actions, group, widths[group]);
+                                },
+                            );
+                        } else {
+                            let width = if group == 0 {
+                                let other_widths = row
+                                    .iter()
+                                    .filter(|&&other| other != 0)
+                                    .map(|&other| widths[other])
+                                    .sum::<f32>();
+                                (available
+                                    - other_widths
+                                    - controls_style::GROUP_GAP
+                                        * row.len().saturating_sub(1) as f32)
+                                    .clamp(SEARCH_MIN_WIDTH, SEARCH_MAX_WIDTH)
+                            } else {
+                                widths[group]
+                            };
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(width, 0.0),
+                                egui::Layout::left_to_right(egui::Align::Min),
+                                |ui| {
+                                    ui.set_min_width(width);
+                                    draw_filter_group(ui, state, actions, group, width);
+                                },
+                            );
+                        }
+                    }
+                },
+            );
+        }
+    });
+    ui.add_space(controls_style::SECTION_GAP);
     draw_folder_scope_strip(ui, state, actions);
     if let Some(error) = &state.month_filter_error {
         ui.colored_label(ERROR_COLOR, error.as_str());
+    }
+}
+
+fn filter_rows(available: f32, widths: [f32; 5]) -> Vec<Vec<usize>> {
+    let gap = controls_style::GROUP_GAP;
+    let fits = |indices: &[usize]| {
+        indices.iter().map(|&index| widths[index]).sum::<f32>()
+            + gap * indices.len().saturating_sub(1) as f32
+            <= available
+    };
+    if available >= 1000.0 && fits(&[0, 1, 2, 3, 4]) {
+        vec![vec![0, 1, 2, 3, 4]]
+    } else if available >= 800.0 && fits(&[0, 1, 2, 3]) {
+        vec![vec![0, 1, 2, 3], vec![4]]
+    } else if available >= 800.0 && fits(&[1, 2, 3, 4]) {
+        vec![vec![0], vec![1, 2, 3, 4]]
+    } else if available >= 500.0
+        && widths[1].max(widths[2]) * 2.0 + gap <= available
+        && widths[3].max(widths[4]) * 2.0 + gap <= available
+    {
+        vec![vec![0], vec![1, 2], vec![3, 4]]
+    } else {
+        vec![vec![0], vec![1], vec![2], vec![3], vec![4]]
     }
 }
 
@@ -88,33 +165,92 @@ pub(super) fn draw_split_row(
     });
 }
 
-fn draw_filter_controls(
+fn measure_filter_group(ui: &mut egui::Ui, state: &ApplicationState, group: usize) -> f32 {
+    let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(4096.0, 100.0));
+    let mut measure = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("filter_measure", group))
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center))
+            .sizing_pass()
+            .invisible(),
+    );
+    draw_filter_group(
+        &mut measure,
+        state,
+        &mut Vec::new(),
+        group,
+        SEARCH_MIN_WIDTH,
+    );
+    measure.min_rect().width()
+}
+
+fn draw_filter_group(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+    group: usize,
+    search_width: f32,
+) {
+    match group {
+        0 => draw_search_group(ui, state, actions, search_width),
+        1 => draw_type_group(ui, state, actions),
+        2 => draw_drive_group(ui, state, actions),
+        3 => draw_month_group(ui, state, actions),
+        4 => draw_action_group(ui, state, actions),
+        _ => unreachable!("filter group index is bounded by the layout"),
+    }
+}
+
+fn draw_search_group(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+    width: f32,
+) {
+    let mut search = state.search.clone();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = controls_style::FIELD_GAP;
+        controls_style::input_frame().show(ui, |ui| {
+            let response = ui.add_sized(
+                [
+                    (width - 2.0 * f32::from(controls_style::SEARCH_PADDING_X) - 2.0).max(0.0),
+                    ui.spacing().interact_size.y,
+                ],
+                egui::TextEdit::singleline(&mut search)
+                    .margin(egui::Margin {
+                        left: 26,
+                        right: 4,
+                        top: 2,
+                        bottom: 2,
+                    })
+                    .hint_text("Name, extension, or path"),
+            );
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(response.rect.left() + 13.0, response.rect.center().y),
+                egui::vec2(14.0, 14.0),
+            );
+            icons::paint_magnifier(ui.painter(), icon_rect, controls_style::SLATE_500);
+            if response.changed() {
+                actions.push(ApplicationAction::SetSearch(search));
+            }
+        });
+    });
+}
+
+fn draw_type_group(
     ui: &mut egui::Ui,
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    let mut search = state.search.clone();
-    let mut year = state.month_year.clone();
-    let mut month = state.month_number.clone();
-    let search_width = (ui.available_width() - FILTER_CONTROLS_RESERVED_WIDTH)
-        .clamp(SEARCH_MIN_WIDTH, SEARCH_MAX_WIDTH);
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut search)
-                    .desired_width(search_width)
-                    .hint_text("Name, extension, or path"),
-            )
-            .changed()
-        {
-            actions.push(ApplicationAction::SetSearch(search));
-        }
-
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = controls_style::FIELD_GAP;
+        ui.label(egui::RichText::new("Type").color(controls_style::SLATE_500));
         let categories: &[Category] = match state.active_mode {
             Mode::Media => &[Category::Image, Category::Video],
             Mode::Docs => &[Category::Document],
         };
-        egui::ComboBox::from_label("Type")
+        egui::ComboBox::from_id_salt("Type")
             .selected_text(state.category_filter.map(category_label).unwrap_or("All"))
             .width(78.0)
             .show_ui(ui, |ui| {
@@ -136,14 +272,24 @@ fn draw_filter_controls(
                     }
                 }
             });
+    });
+}
 
+fn draw_drive_group(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = controls_style::FIELD_GAP;
+        ui.label(egui::RichText::new("Drive").color(controls_style::SLATE_500));
         let drives = state.filter_drives();
         let selected_drive = state
             .drive_filter
             .as_ref()
             .map(|drive| drive.display().to_string())
             .unwrap_or_else(|| "All drives".to_owned());
-        egui::ComboBox::from_label("Drive")
+        egui::ComboBox::from_id_salt("Drive")
             .selected_text(selected_drive)
             .width(84.0)
             .show_ui(ui, |ui| {
@@ -166,56 +312,72 @@ fn draw_filter_controls(
                     }
                 }
             });
+    });
+}
 
-        let label_width: f32 = ["Month", "-"]
-            .into_iter()
-            .map(|text| {
-                egui::WidgetText::from(text)
-                    .into_galley(
-                        ui,
-                        Some(egui::TextWrapMode::Extend),
-                        f32::INFINITY,
-                        egui::FontSelection::Default,
-                    )
-                    .size()
-                    .x
+fn draw_month_group(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    let mut year = state.month_year.clone();
+    let mut month = state.month_number.clone();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = controls_style::FIELD_GAP;
+        ui.label(egui::RichText::new("Month").color(controls_style::SLATE_500));
+        let year_changed = controls_style::input_frame()
+            .show(ui, |ui| {
+                ui.add_sized(
+                    [
+                        controls_style::YEAR_INPUT_WIDTH,
+                        ui.spacing().interact_size.y,
+                    ],
+                    egui::TextEdit::singleline(&mut year)
+                        .hint_text("YYYY")
+                        .desired_width(controls_style::YEAR_INPUT_WIDTH),
+                )
+                .changed()
             })
-            .sum();
-        // The two text edits each have four points of margin on either side.
-        let month_group_width =
-            label_width + 44.0 + 30.0 + 16.0 + 3.0 * ui.spacing().item_spacing.x;
-        let (year_changed, month_changed) = ui
-            .allocate_ui_with_layout(
-                egui::vec2(month_group_width, ui.spacing().interact_size.y),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.label("Month");
-                    let year_changed = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut year)
-                                .desired_width(44.0)
-                                .hint_text("YYYY"),
-                        )
-                        .changed();
-                    ui.label("-");
-                    let month_changed = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut month)
-                                .desired_width(30.0)
-                                .hint_text("MM"),
-                        )
-                        .changed();
-                    (year_changed, month_changed)
-                },
-            )
+            .inner;
+        ui.label(egui::RichText::new("-").color(controls_style::SLATE_500));
+        let month_changed = controls_style::input_frame()
+            .show(ui, |ui| {
+                ui.add_sized(
+                    [
+                        controls_style::MONTH_INPUT_WIDTH,
+                        ui.spacing().interact_size.y,
+                    ],
+                    egui::TextEdit::singleline(&mut month)
+                        .hint_text("MM")
+                        .desired_width(controls_style::MONTH_INPUT_WIDTH),
+                )
+                .changed()
+            })
             .inner;
         if year_changed || month_changed {
             actions.push(ApplicationAction::SetMonthFilter { year, month });
         }
+    });
+}
 
-        if ui.button("Clear all filters").clicked() {
-            actions.push(ApplicationAction::ClearFilters);
-        }
+fn draw_action_group(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = controls_style::FIELD_GAP;
+        ui.scope(|ui| {
+            let widgets = &mut ui.style_mut().visuals.widgets;
+            widgets.inactive.weak_bg_fill = controls_style::WHITE;
+            widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, controls_style::SLATE_200);
+            widgets.hovered.weak_bg_fill = controls_style::SLATE_100;
+            widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, controls_style::SLATE_200);
+            if ui.button("Clear all filters").clicked() {
+                actions.push(ApplicationAction::ClearFilters);
+            }
+        });
+        draw_scan_group(ui, state, actions);
     });
 }
 
@@ -224,31 +386,54 @@ fn draw_scan_group(
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    ui.horizontal(|ui| {
-        let target_label = match &state.scan_target {
-            ScanTarget::All => "All available drives".to_owned(),
-            ScanTarget::Custom(path) => path.display().to_string(),
-        };
+    let target_text = controls_style::target_chip_text(&state.scan_target);
+    controls_style::scan_group_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if controls_style::target_chip_visible(ui.ctx().screen_rect().width()) {
+                controls_style::target_chip_frame().show(ui, |ui| {
+                    ui.add_sized(
+                        [153.0, ui.spacing().interact_size.y],
+                        egui::Label::new(
+                            egui::RichText::new(target_text.as_str())
+                                .font(egui::FontId::monospace(11.0)),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(target_text.as_str());
+                });
+            }
 
-        ui.add_sized(
-            [150.0, ui.spacing().interact_size.y],
-            egui::Label::new(target_label.clone()).truncate(),
-        )
-        .on_hover_text(target_label.clone());
-
-        theme::primary_scope(ui, |ui| {
-            let items =
-                scan_menu::scan_menu_items(&state.scan_target, state.scan_controls_disabled());
-            ui.add_enabled_ui(!state.scan_controls_disabled(), |ui| {
-                ui.spacing_mut().button_padding.x += 6.0;
-                ui.menu_button("Scan ▾", |ui| {
-                    ui.set_min_width(280.0);
-                    for item in &items {
-                        if draw_scan_menu_item(ui, item) {
-                            actions.push(scan_menu_action(item.action));
-                            ui.close_menu();
-                        }
-                    }
+            theme::primary_scope(ui, |ui| {
+                let items =
+                    scan_menu::scan_menu_items(&state.scan_target, state.scan_controls_disabled());
+                ui.add_enabled_ui(!state.scan_controls_disabled(), |ui| {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(30.0, 5.0);
+                        let button = ui.menu_button("Scan", |ui| {
+                            ui.set_min_width(288.0);
+                            for item in &items {
+                                if draw_scan_menu_item(ui, item) {
+                                    actions.push(scan_menu_action(item.action));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        let rect = button.response.rect;
+                        let play_rect = egui::Rect::from_center_size(
+                            egui::pos2(rect.left() + 14.0, rect.center().y),
+                            egui::vec2(12.0, 12.0),
+                        );
+                        let chevron_rect = egui::Rect::from_center_size(
+                            egui::pos2(rect.right() - 14.0, rect.center().y),
+                            egui::vec2(10.0, 10.0),
+                        );
+                        icons::paint_play(ui.painter(), play_rect, controls_style::WHITE);
+                        icons::paint_chevron_down(
+                            ui.painter(),
+                            chevron_rect,
+                            controls_style::WHITE,
+                        );
+                    });
                 });
             });
         });
@@ -305,16 +490,39 @@ fn draw_folder_scope_strip(
 }
 
 fn draw_scan_menu_item(ui: &mut egui::Ui, item: &ScanMenuItem) -> bool {
-    let text = match &item.hint {
-        Some(hint) => format!("{}\n{}", item.title, hint),
-        None => item.title.clone(),
-    };
-    let response = ui.add_enabled(
-        item.enabled,
-        egui::Button::new(text)
-            .min_size(egui::vec2(264.0, 36.0))
-            .wrap(),
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &item.title,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(14.0),
+            color: egui::Color32::from_rgb(15, 23, 42),
+            ..Default::default()
+        },
     );
+    if let Some(hint) = &item.hint {
+        job.append(
+            &format!("\n{hint}"),
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(12.0),
+                color: controls_style::SLATE_500,
+                ..Default::default()
+            },
+        );
+    }
+    let response = ui.scope(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        widgets.hovered.weak_bg_fill = controls_style::SKY_50;
+        widgets.hovered.bg_fill = controls_style::SKY_50;
+        ui.add_enabled(
+            item.enabled,
+            egui::Button::new(job)
+                .min_size(egui::vec2(272.0, 36.0))
+                .wrap(),
+        )
+    });
+    let response = response.inner;
     if let Some(hint) = &item.hint {
         response.clone().on_hover_text(hint);
     }
