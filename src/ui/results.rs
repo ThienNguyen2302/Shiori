@@ -1,54 +1,149 @@
 use super::{
     build_folder_tree, category_label, draw_split_row, format_modified, format_size, page_summary,
     ApplicationAction, ApplicationState, Entry, FolderTreeNode, ResultsView, ERROR_COLOR,
-    RESULTS_PAGINATION_WIDTH, TREE_INDENT,
+    TREE_INDENT,
 };
+#[path = "results_style.rs"]
+mod style;
+use style::{
+    draw_grid_header, draw_styled_cell, draw_tree_guides, results_column_widths, results_columns,
+    results_row_style, results_table_width, ResultsColumns, ResultsRowStyle, RESULTS_BORDER,
+    RESULTS_COLUMN_GAP, RESULTS_MUTED, RESULTS_SURFACE, RESULTS_TEXT,
+};
+
+const RESULTS_TOOLBAR_RIGHT_WIDTH: f32 = 340.0;
 
 pub(super) fn draw_results_toolbar(
     ui: &mut egui::Ui,
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    draw_split_row(
-        ui,
-        actions,
-        RESULTS_PAGINATION_WIDTH,
-        |ui, actions| {
-            ui.horizontal_wrapped(|ui| {
+    let response = egui::Frame::new()
+        .fill(RESULTS_SURFACE)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            draw_split_row(
+                ui,
+                actions,
+                RESULTS_TOOLBAR_RIGHT_WIDTH,
+                |ui, actions| {
+                    ui.horizontal_wrapped(|ui| {
+                        draw_view_switch(ui, state, actions);
+                        if ui.ctx().screen_rect().width() >= 1024.0 {
+                            ui.separator();
+                        }
+                        draw_results_actions(ui, state, actions);
+                    });
+                },
+                |ui, actions| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.scope(|ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+                            if ui
+                                .add_enabled(state.page_index > 0, egui::Button::new("Previous"))
+                                .clicked()
+                            {
+                                actions.push(ApplicationAction::PreviousPage);
+                            }
+                            ui.label(
+                                egui::RichText::new(page_summary(state))
+                                    .size(11.0)
+                                    .color(RESULTS_TEXT)
+                                    .monospace(),
+                            );
+                            if ui
+                                .add_enabled(
+                                    state.page_index < state.last_page_index(),
+                                    egui::Button::new("Next"),
+                                )
+                                .clicked()
+                            {
+                                actions.push(ApplicationAction::NextPage);
+                            }
+                        });
+                    });
+                },
+            );
+        });
+    let rect = response.response.rect;
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        egui::Stroke::new(1.0, RESULTS_BORDER),
+    );
+}
+
+fn draw_view_switch(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    egui::Frame::new()
+        .fill(egui::Color32::from_rgb(226, 232, 240))
+        .stroke(egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgb(203, 213, 225),
+        ))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
                 for (view, label) in [
                     (ResultsView::FolderTree, "Folder Tree"),
                     (ResultsView::FlatList, "Flat List"),
                 ] {
+                    let selected = state.results_view == view;
+                    let text_color = if selected {
+                        RESULTS_TEXT
+                    } else {
+                        RESULTS_MUTED
+                    };
                     if ui
-                        .selectable_label(state.results_view == view, label)
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(label).size(12.0).color(text_color),
+                            )
+                            .selected(selected)
+                            .frame(selected)
+                            .corner_radius(egui::CornerRadius::same(6)),
+                        )
                         .clicked()
                     {
                         actions.push(ApplicationAction::SetResultsView(view));
                     }
                 }
             });
-        },
-        |ui, actions| {
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(state.page_index > 0, egui::Button::new("Previous"))
-                    .clicked()
-                {
-                    actions.push(ApplicationAction::PreviousPage);
-                }
-                ui.label(page_summary(state));
-                if ui
-                    .add_enabled(
-                        state.page_index < state.last_page_index(),
-                        egui::Button::new("Next"),
-                    )
-                    .clicked()
-                {
-                    actions.push(ApplicationAction::NextPage);
-                }
-            });
-        },
-    );
+        });
+}
+
+fn draw_results_actions(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    let can_act = state.selection.is_some() && !state.scan_controls_disabled();
+    let can_rescan = can_act && state.pending_scan_target.is_none();
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+        for (label, action, enabled) in [
+            ("Open", ApplicationAction::OpenSelectedFile, can_act),
+            (
+                "Open containing folder",
+                ApplicationAction::OpenSelectedFolder,
+                can_act,
+            ),
+            (
+                "Rescan selected folder",
+                ApplicationAction::RequestFolderRescan,
+                can_rescan,
+            ),
+        ] {
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                actions.push(action);
+            }
+        }
+    });
 }
 
 pub(super) fn draw_results(
@@ -76,11 +171,21 @@ pub(super) fn draw_results(
         });
 }
 
-fn draw_header_row(ui: &mut egui::Ui, headers: &[&str]) {
-    for header in headers {
-        ui.strong(*header);
+fn results_headers(view: ResultsView, columns: ResultsColumns) -> Vec<&'static str> {
+    let mut headers = vec!["Name"];
+    if view == ResultsView::FlatList && columns.show_folder {
+        headers.push("Folder");
     }
-    ui.end_row();
+    if columns.show_size {
+        headers.push("Size");
+    }
+    if columns.show_modified {
+        headers.push("Modified");
+    }
+    if columns.show_type {
+        headers.push("Type");
+    }
+    headers
 }
 
 fn draw_folder_tree(
@@ -89,25 +194,38 @@ fn draw_folder_tree(
     actions: &mut Vec<ApplicationAction>,
 ) {
     let roots = build_folder_tree(&state.folder_summaries, &state.loaded_folder_entries());
-    ui.weak("The tree reflects every file matching the current mode and filters.");
-    let width = ui.available_width();
-    let show_size = width >= 420.0;
-    let show_details = width >= 620.0;
-    let mut headers = vec!["Name"];
-    if show_size {
-        headers.push("Size");
-    }
-    if show_details {
-        headers.extend(["Modified", "Type"]);
-    }
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(
+                "The tree reflects every file matching the current mode and filters.",
+            )
+            .size(11.0)
+            .color(RESULTS_MUTED),
+        )
+        .truncate(),
+    );
+    let columns = results_columns(ResultsView::FolderTree, ui.ctx().screen_rect().width());
+    let widths = results_column_widths(ui.available_width(), ResultsView::FolderTree, columns);
+    let headers = results_headers(ResultsView::FolderTree, columns);
+    let mut row_index = 0;
+    let table_width = results_table_width(&widths);
     egui::Grid::new("shiori_folder_tree")
-        .striped(true)
-        .spacing([16.0, 6.0])
-        .num_columns(4)
+        .spacing([RESULTS_COLUMN_GAP, 0.0])
+        .num_columns(widths.len())
         .show(ui, |ui| {
-            draw_header_row(ui, &headers);
+            draw_grid_header(ui, &headers, &widths);
             for root in &roots {
-                draw_tree_node(ui, root, 0, state, actions, show_size, show_details);
+                draw_tree_node(
+                    ui,
+                    root,
+                    0,
+                    state,
+                    actions,
+                    columns,
+                    &widths,
+                    table_width,
+                    &mut row_index,
+                );
             }
         });
 }
@@ -133,35 +251,77 @@ fn draw_tree_node(
     depth: usize,
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
-    show_size: bool,
-    show_details: bool,
+    columns: ResultsColumns,
+    widths: &[f32],
+    table_width: f32,
+    row_index: &mut usize,
 ) {
     let (label, node) = compact_folder_chain(node);
     let expanded = state.folder_is_expanded(&node.path);
-    ui.horizontal(|ui| {
-        ui.add_space(depth as f32 * TREE_INDENT);
-        if ui
-            .small_button(egui::RichText::new(if expanded { "v" } else { ">" }).monospace())
+    let style = results_row_style(
+        ui,
+        table_width,
+        *row_index,
+        state.parent_filter_is(&node.path),
+        ("folder_tree_row", *row_index),
+    );
+    let mut column_index = 0;
+    draw_styled_cell(ui, widths[column_index], style, |cell_ui, rect| {
+        draw_tree_guides(cell_ui.painter(), rect, depth);
+        cell_ui.add_space((depth as f32 * TREE_INDENT).min(126.0));
+        if cell_ui
+            .add_sized(
+                [18.0, 20.0],
+                egui::Button::new(
+                    egui::RichText::new(if expanded { "v" } else { ">" }).monospace(),
+                )
+                .frame(false),
+            )
             .on_hover_text(if expanded { "Collapse" } else { "Expand" })
             .clicked()
         {
             actions.push(ApplicationAction::ToggleTreeFolder(node.path.clone()));
         }
-        if ui
-            .selectable_label(
-                state.parent_filter_is(&node.path),
-                egui::RichText::new(label).strong(),
+        cell_ui.add_space(4.0);
+        let count = format!("{} matching file(s)", node.matching_files);
+        let available_width = cell_ui.available_width();
+        let count_width = (count.len() as f32 * 5.5)
+            .clamp(72.0, 132.0)
+            .min(available_width * 0.45);
+        let name_width = (available_width - count_width - 8.0).max(0.0);
+        let response = cell_ui
+            .add_sized(
+                [name_width, 22.0],
+                egui::Button::new(egui::RichText::new(label).strong())
+                    .selected(style.selected)
+                    .truncate()
+                    .frame(false),
             )
-            .on_hover_text("Filter results to this folder and its subfolders.")
-            .clicked()
-        {
+            .on_hover_text("Filter results to this folder and its subfolders.");
+        if response.clicked() {
             actions.push(ApplicationAction::SelectTreeFolder(node.path.clone()));
         }
+        cell_ui.add(
+            egui::Label::new(egui::RichText::new(count).size(10.0).color(RESULTS_MUTED)).truncate(),
+        );
     });
-    ui.weak(format!("{} matching file(s)", node.matching_files));
-    ui.label("");
-    ui.label("Folder");
+    column_index += 1;
+
+    if columns.show_size {
+        draw_styled_cell(ui, widths[column_index], style, |_, _| {});
+        column_index += 1;
+    }
+    if columns.show_modified {
+        draw_styled_cell(ui, widths[column_index], style, |_, _| {});
+        column_index += 1;
+    }
+    if columns.show_type {
+        draw_styled_cell(ui, widths[column_index], style, |cell_ui, _| {
+            cell_ui.label(egui::RichText::new("Folder").color(RESULTS_MUTED));
+        });
+    }
     ui.end_row();
+    *row_index += 1;
 
     if !expanded {
         return;
@@ -173,24 +333,52 @@ fn draw_tree_node(
             depth + 1,
             state,
             actions,
-            show_size,
-            show_details,
+            columns,
+            widths,
+            table_width,
+            row_index,
         );
     }
-    let file_indent = (depth + 1) as f32 * TREE_INDENT + TREE_INDENT;
     for entry in &node.files {
-        draw_file_name_cell(ui, entry, file_indent, state, actions);
-        draw_metadata_cells(ui, entry, show_size, show_details);
+        let style = results_row_style(
+            ui,
+            table_width,
+            *row_index,
+            state.result_selected(entry),
+            ("folder_tree_row", *row_index),
+        );
+        let indent = ((depth + 1) as f32 * TREE_INDENT).min(126.0);
+        draw_file_name_cell(
+            ui,
+            entry,
+            widths[0],
+            indent,
+            depth + 1,
+            style,
+            state,
+            actions,
+        );
+        let mut column_index = 1;
+        draw_metadata_cells(ui, entry, columns, widths, &mut column_index, style);
         ui.end_row();
+        *row_index += 1;
     }
     if state.folder_has_more_files(&node.path) {
-        ui.horizontal(|ui| {
-            ui.add_space(file_indent);
-            if ui.small_button("Load more files").clicked() {
+        let style = results_row_style(
+            ui,
+            table_width,
+            *row_index,
+            false,
+            ("folder_tree_row", *row_index),
+        );
+        draw_styled_cell(ui, widths[0], style, |cell_ui, _| {
+            cell_ui.add_space(((depth + 1) as f32 * TREE_INDENT).min(126.0));
+            if cell_ui.small_button("Load more files").clicked() {
                 actions.push(ApplicationAction::LoadMoreFolderChildren(node.path.clone()));
             }
         });
         ui.end_row();
+        *row_index += 1;
     }
 }
 
@@ -199,33 +387,42 @@ fn draw_flat_list(
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    let width = ui.available_width();
-    let show_size = width >= 420.0;
-    let show_details = width >= 620.0;
-    let show_folder = width >= 320.0;
+    let columns = results_columns(ResultsView::FlatList, ui.ctx().screen_rect().width());
+    let widths = results_column_widths(ui.available_width(), ResultsView::FlatList, columns);
+    let headers = results_headers(ResultsView::FlatList, columns);
+    let mut row_index = 0;
+    let table_width = results_table_width(&widths);
     egui::Grid::new("shiori_result_grid")
-        .striped(true)
-        .spacing([16.0, 6.0])
-        .num_columns(5)
+        .spacing([RESULTS_COLUMN_GAP, 0.0])
+        .num_columns(widths.len())
         .show(ui, |ui| {
-            let mut headers = vec!["Name"];
-            if show_size {
-                headers.push("Size");
-            }
-            if show_details {
-                headers.extend(["Modified", "Type"]);
-            }
-            if show_folder {
-                headers.push("Folder");
-            }
-            draw_header_row(ui, &headers);
+            draw_grid_header(ui, &headers, &widths);
             for entry in &state.results {
-                draw_file_name_cell(ui, entry, 0.0, state, actions);
-                draw_metadata_cells(ui, entry, show_size, show_details);
-                if show_folder {
-                    ui.label(entry.parent_folder.display().to_string());
+                let style = results_row_style(
+                    ui,
+                    table_width,
+                    row_index,
+                    state.result_selected(entry),
+                    ("flat_list_row", row_index),
+                );
+                draw_file_name_cell(ui, entry, widths[0], 0.0, 0, style, state, actions);
+                let mut column_index = 1;
+                if columns.show_folder {
+                    let folder_width = widths[column_index];
+                    draw_styled_cell(ui, folder_width, style, |cell_ui, _| {
+                        let folder = entry.parent_folder.display().to_string();
+                        cell_ui
+                            .add(
+                                egui::Label::new(egui::RichText::new(folder.clone()).monospace())
+                                    .truncate(),
+                            )
+                            .on_hover_text(folder);
+                    });
+                    column_index += 1;
                 }
+                draw_metadata_cells(ui, entry, columns, &widths, &mut column_index, style);
                 ui.end_row();
+                row_index += 1;
             }
         });
 }
@@ -233,16 +430,31 @@ fn draw_flat_list(
 fn draw_file_name_cell(
     ui: &mut egui::Ui,
     entry: &Entry,
+    width: f32,
     indent: f32,
+    depth: usize,
+    style: ResultsRowStyle,
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    ui.horizontal(|ui| {
-        ui.add_space(indent);
-        let response = ui
-            .selectable_label(
-                state.result_selected(entry),
-                entry.file_name.to_string_lossy().into_owned(),
+    draw_styled_cell(ui, width, style, |cell_ui, rect| {
+        if depth > 0 {
+            draw_tree_guides(cell_ui.painter(), rect, depth);
+        }
+        cell_ui.add_space(indent);
+        let (marker, _) = cell_ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+        cell_ui
+            .painter()
+            .circle_filled(marker.center(), 3.0, egui::Color32::from_rgb(2, 132, 199));
+        cell_ui.add_space(6.0);
+        let name_width = cell_ui.available_width();
+        let response = cell_ui
+            .add_sized(
+                [name_width, 22.0],
+                egui::Button::new(entry.file_name.to_string_lossy().into_owned())
+                    .selected(state.result_selected(entry))
+                    .truncate()
+                    .frame(false),
             )
             .on_hover_text(entry.full_path.display().to_string());
         if response.clicked() {
@@ -259,6 +471,63 @@ fn draw_file_name_cell(
             draw_item_actions_menu(ui, entry, state, actions);
         });
     });
+}
+
+fn draw_metadata_cells(
+    ui: &mut egui::Ui,
+    entry: &Entry,
+    columns: ResultsColumns,
+    widths: &[f32],
+    column_index: &mut usize,
+    style: ResultsRowStyle,
+) {
+    if columns.show_size {
+        let size = format_size(entry.size_bytes);
+        draw_styled_cell(ui, widths[*column_index], style, |cell_ui, _| {
+            cell_ui
+                .add(egui::Label::new(egui::RichText::new(size).monospace()).truncate())
+                .on_hover_text(format!("{} bytes", entry.size_bytes));
+        });
+        *column_index += 1;
+    }
+    if columns.show_modified {
+        draw_styled_cell(
+            ui,
+            widths[*column_index],
+            style,
+            |cell_ui, _| match format_modified(entry.modified_timestamp) {
+                Ok(modified) => {
+                    cell_ui.add(egui::Label::new(modified).truncate());
+                }
+                Err(error) => {
+                    cell_ui
+                        .colored_label(ERROR_COLOR, "Invalid date")
+                        .on_hover_text(format!(
+                            "Unix time {} could not be converted: {error}",
+                            entry.modified_timestamp
+                        ));
+                }
+            },
+        );
+        *column_index += 1;
+    }
+    if columns.show_type {
+        let file_type = if entry.extension.is_empty() {
+            category_label(entry.category).to_owned()
+        } else {
+            format!(
+                "{} ({})",
+                category_label(entry.category),
+                entry.extension.to_ascii_uppercase()
+            )
+        };
+        draw_styled_cell(ui, widths[*column_index], style, |cell_ui, _| {
+            cell_ui
+                .add(egui::Label::new(file_type).truncate())
+                .on_hover_text(entry.full_path.display().to_string());
+        });
+        *column_index += 1;
+    }
 }
 
 fn draw_item_actions_menu(
@@ -301,33 +570,6 @@ fn draw_item_actions_menu(
     }
 }
 
-fn draw_metadata_cells(ui: &mut egui::Ui, entry: &Entry, show_size: bool, show_details: bool) {
-    if show_size {
-        ui.label(format_size(entry.size_bytes))
-            .on_hover_text(format!("{} bytes", entry.size_bytes));
-    }
-    if !show_details {
-        return;
-    }
-    match format_modified(entry.modified_timestamp) {
-        Ok(modified) => {
-            ui.label(modified);
-        }
-        Err(error) => {
-            ui.colored_label(ERROR_COLOR, "Invalid date")
-                .on_hover_text(format!(
-                    "Unix time {} could not be converted: {error}",
-                    entry.modified_timestamp
-                ));
-        }
-    }
-    ui.label(if entry.extension.is_empty() {
-        category_label(entry.category).to_owned()
-    } else {
-        format!(
-            "{} ({})",
-            category_label(entry.category),
-            entry.extension.to_ascii_uppercase()
-        )
-    });
-}
+#[cfg(test)]
+#[path = "tests/results_layout.rs"]
+mod results_layout_tests;
