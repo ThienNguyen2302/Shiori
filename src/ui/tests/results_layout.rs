@@ -186,7 +186,7 @@ fn click_text(
 
 #[test]
 fn folder_tree_compacted_labels_render_left_aligned_breadcrumbs_and_full_path_tooltips() {
-    let mut breadcrumb_x = None;
+    let mut breadcrumb_x: Option<f32> = None;
     for width in [1280.0_f32, 900.0, 760.0, 440.0] {
         let context = egui::Context::default();
         crate::theme::apply(&context);
@@ -218,13 +218,15 @@ fn folder_tree_compacted_labels_render_left_aligned_breadcrumbs_and_full_path_to
             breadcrumb_x = Some(breadcrumb.pos.x);
         }
 
-        let count = text_position(&output, "2 matching file(s)");
+        let count_shape = text_shape_with_fragment(&output, "2 matching file(s)");
+        let breadcrumb_center_y = breadcrumb.pos.y + breadcrumb.galley.rect.height() * 0.5;
+        let count_center_y = count_shape.pos.y + count_shape.galley.rect.height() * 0.5;
         assert!(
-            (count.y - breadcrumb.pos.y).abs() <= 1.0,
+            (count_center_y - breadcrumb_center_y).abs() <= 1.0,
             "folder count should share the breadcrumb row at {width}px"
         );
         assert!(
-            breadcrumb.pos.x + breadcrumb.galley.rect.width() <= count.x,
+            breadcrumb.pos.x + breadcrumb.galley.rect.width() <= count_shape.pos.x,
             "breadcrumb should truncate before the folder count at {width}px"
         );
         assert!(

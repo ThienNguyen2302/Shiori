@@ -294,7 +294,6 @@ fn draw_tree_node(
         table_width,
         *row_index,
         state.parent_filter_is(&node.path),
-        ("folder_tree_row", *row_index),
     );
     let mut column_index = 0;
     draw_styled_cell(ui, widths[column_index], style, |cell_ui, rect| {
@@ -315,6 +314,12 @@ fn draw_tree_node(
         }
         cell_ui.add_space(4.0);
         let count = format!("{} matching file(s)", node.matching_files);
+        let count_font = egui::FontId::proportional(10.0);
+        let count_text_width = cell_ui
+            .painter()
+            .layout_no_wrap(count.clone(), count_font.clone(), RESULTS_MUTED)
+            .size()
+            .x;
         let available_width = cell_ui.available_width();
         let count_width = (count.len() as f32 * 5.5)
             .clamp(72.0, 132.0)
@@ -322,25 +327,37 @@ fn draw_tree_node(
         let name_width = (available_width - count_width - 8.0).max(0.0);
         let breadcrumb = folder_breadcrumb_job(cell_ui, &label);
         let response = cell_ui
-            .add_sized(
-                [name_width, 22.0],
-                egui::Button::new(breadcrumb)
-                    .selected(style.selected)
-                    .truncate()
-                    .frame(false),
+            .allocate_ui_with_layout(
+                egui::vec2(name_width, 22.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |name_ui| {
+                    name_ui.set_min_width(name_width);
+                    name_ui.add(
+                        egui::Button::new(breadcrumb)
+                            .selected(style.selected)
+                            .truncate()
+                            .frame(false),
+                    )
+                },
             )
+            .inner
             .on_hover_text(node.path.display().to_string());
         if response.clicked() {
             actions.push(ApplicationAction::SelectTreeFolder(node.path.clone()));
         }
         cell_ui.allocate_ui_with_layout(
             egui::vec2(count_width, 22.0),
-            egui::Layout::right_to_left(egui::Align::Center),
+            egui::Layout::left_to_right(egui::Align::Center),
             |count_ui| {
                 count_ui.set_min_width(count_width);
+                count_ui.add_space((count_width - count_text_width).max(0.0));
                 count_ui.add(
-                    egui::Label::new(egui::RichText::new(count).size(10.0).color(RESULTS_MUTED))
-                        .truncate(),
+                    egui::Label::new(
+                        egui::RichText::new(count)
+                            .font(count_font)
+                            .color(RESULTS_MUTED),
+                    )
+                    .truncate(),
                 );
             },
         );
@@ -380,13 +397,7 @@ fn draw_tree_node(
         );
     }
     for entry in &node.files {
-        let style = results_row_style(
-            ui,
-            table_width,
-            *row_index,
-            state.result_selected(entry),
-            ("folder_tree_row", *row_index),
-        );
+        let style = results_row_style(ui, table_width, *row_index, state.result_selected(entry));
         let indent = ((depth + 1) as f32 * TREE_INDENT).min(126.0);
         draw_file_name_cell(
             ui,
@@ -404,13 +415,7 @@ fn draw_tree_node(
         *row_index += 1;
     }
     if state.folder_has_more_files(&node.path) {
-        let style = results_row_style(
-            ui,
-            table_width,
-            *row_index,
-            false,
-            ("folder_tree_row", *row_index),
-        );
+        let style = results_row_style(ui, table_width, *row_index, false);
         draw_styled_cell(ui, widths[0], style, |cell_ui, _| {
             cell_ui.add_space(((depth + 1) as f32 * TREE_INDENT).min(126.0));
             if cell_ui.small_button("Load more files").clicked() {
@@ -438,13 +443,8 @@ fn draw_flat_list(
         .show(ui, |ui| {
             draw_grid_header(ui, &headers, &widths);
             for entry in &state.results {
-                let style = results_row_style(
-                    ui,
-                    table_width,
-                    row_index,
-                    state.result_selected(entry),
-                    ("flat_list_row", row_index),
-                );
+                let style =
+                    results_row_style(ui, table_width, row_index, state.result_selected(entry));
                 draw_file_name_cell(ui, entry, widths[0], 0.0, 0, style, state, actions);
                 let mut column_index = 1;
                 if columns.show_folder {

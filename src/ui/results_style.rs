@@ -87,8 +87,12 @@ pub(super) fn draw_grid_header(ui: &mut egui::Ui, headers: &[&str], widths: &[f3
             egui::Stroke::new(1.0, RESULTS_BORDER),
         );
         let inner = rect.shrink2(egui::vec2(RESULTS_CELL_PADDING, 3.0));
-        ui.put(
-            inner,
+        let mut cell_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        cell_ui.add(
             egui::Label::new(
                 egui::RichText::new(*header)
                     .size(11.0)
@@ -123,21 +127,17 @@ pub(super) fn draw_tree_guides(painter: &egui::Painter, rect: egui::Rect, depth:
 }
 
 pub(super) fn results_row_style(
-    ui: &mut egui::Ui,
+    ui: &egui::Ui,
     table_width: f32,
     row_index: usize,
     selected: bool,
-    id: impl std::hash::Hash,
 ) -> ResultsRowStyle {
     let rect =
         egui::Rect::from_min_size(ui.cursor().min, egui::vec2(table_width, RESULTS_ROW_HEIGHT));
-    let hovered = ui
-        .interact(rect, ui.make_persistent_id(id), egui::Sense::hover())
-        .hovered();
     ResultsRowStyle {
         selected,
         striped: row_index % 2 == 1,
-        hovered,
+        hovered: ui.rect_contains_pointer(rect),
     }
 }
 
