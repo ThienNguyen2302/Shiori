@@ -238,11 +238,42 @@ pub(super) fn compact_folder_chain(node: &FolderTreeNode) -> (String, &FolderTre
     while current.files.is_empty() && current.folders.len() == 1 {
         current = &current.folders[0];
         if !label.ends_with(['\\', '/']) {
-            label.push(std::path::MAIN_SEPARATOR);
+            label.push_str(" > ");
         }
         label.push_str(&current.name.to_string_lossy());
     }
     (label, current)
+}
+
+fn folder_breadcrumb_job(ui: &egui::Ui, label: &str) -> egui::text::LayoutJob {
+    let font_id = ui.style().text_styles[&egui::TextStyle::Button].clone();
+    let mut job = egui::text::LayoutJob {
+        halign: egui::Align::Min,
+        ..Default::default()
+    };
+    for (index, segment) in label.split(" > ").enumerate() {
+        if index > 0 {
+            job.append(
+                " > ",
+                0.0,
+                egui::text::TextFormat {
+                    font_id: font_id.clone(),
+                    color: RESULTS_MUTED,
+                    ..Default::default()
+                },
+            );
+        }
+        job.append(
+            segment,
+            0.0,
+            egui::text::TextFormat {
+                font_id: font_id.clone(),
+                color: ui.visuals().strong_text_color(),
+                ..Default::default()
+            },
+        );
+    }
+    job
 }
 
 fn draw_tree_node(
@@ -289,20 +320,29 @@ fn draw_tree_node(
             .clamp(72.0, 132.0)
             .min(available_width * 0.45);
         let name_width = (available_width - count_width - 8.0).max(0.0);
+        let breadcrumb = folder_breadcrumb_job(cell_ui, &label);
         let response = cell_ui
             .add_sized(
                 [name_width, 22.0],
-                egui::Button::new(egui::RichText::new(label).strong())
+                egui::Button::new(breadcrumb)
                     .selected(style.selected)
                     .truncate()
                     .frame(false),
             )
-            .on_hover_text("Filter results to this folder and its subfolders.");
+            .on_hover_text(node.path.display().to_string());
         if response.clicked() {
             actions.push(ApplicationAction::SelectTreeFolder(node.path.clone()));
         }
-        cell_ui.add(
-            egui::Label::new(egui::RichText::new(count).size(10.0).color(RESULTS_MUTED)).truncate(),
+        cell_ui.allocate_ui_with_layout(
+            egui::vec2(count_width, 22.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |count_ui| {
+                count_ui.set_min_width(count_width);
+                count_ui.add(
+                    egui::Label::new(egui::RichText::new(count).size(10.0).color(RESULTS_MUTED))
+                        .truncate(),
+                );
+            },
         );
     });
     column_index += 1;

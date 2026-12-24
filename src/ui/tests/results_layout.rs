@@ -68,6 +68,16 @@ fn render(
     width: f32,
     events: Vec<egui::Event>,
 ) -> (egui::FullOutput, Vec<ApplicationAction>) {
+    render_at_time(context, state, width, events, None)
+}
+
+fn render_at_time(
+    context: &egui::Context,
+    state: &ApplicationState,
+    width: f32,
+    events: Vec<egui::Event>,
+    time: Option<f64>,
+) -> (egui::FullOutput, Vec<ApplicationAction>) {
     let mut actions = Vec::new();
     let output = context.run(
         egui::RawInput {
@@ -75,6 +85,7 @@ fn render(
                 egui::Pos2::ZERO,
                 egui::vec2(width, 600.0),
             )),
+            time,
             events,
             ..Default::default()
         },
@@ -120,6 +131,20 @@ fn text_right(output: &egui::FullOutput, text: &str) -> f32 {
         .unwrap_or_else(|| panic!("{text} is drawn"))
 }
 
+fn text_shape_with_fragment<'a>(
+    output: &'a egui::FullOutput,
+    fragment: &str,
+) -> &'a egui::epaint::TextShape {
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) if shape.galley.job.text.contains(fragment) => Some(shape),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("text containing {fragment:?} is drawn"))
+}
+
 fn header_position(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
     let header_y = text_position(output, "Name").y;
     text_positions(output, text)
@@ -157,6 +182,109 @@ fn click_text(
     let _ = render(context, state, width, vec![pointer(true)]);
     let (_, actions) = render(context, state, width, vec![pointer(false)]);
     actions
+}
+
+#[test]
+fn folder_tree_compacted_labels_render_left_aligned_breadcrumbs_and_full_path_tooltips() {
+    let mut breadcrumb_x = None;
+    for width in [1280.0_f32, 900.0, 760.0, 440.0] {
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        let mut state = initialized_state();
+        state.results_view = ResultsView::FolderTree;
+        let (output, _) = render(&context, &state, width, Vec::new());
+
+        let breadcrumb = text_shape_with_fragment(&output, " > ");
+        assert!(breadcrumb
+            .galley
+            .job
+            .text
+            .contains("deeply-nested-folder-name"));
+        let separator = breadcrumb
+            .galley
+            .job
+            .sections
+            .iter()
+            .find(|section| &breadcrumb.galley.job.text[section.byte_range.clone()] == " > ")
+            .expect("breadcrumb separator has its own styled text section");
+        assert_eq!(separator.format.color, super::style::RESULTS_MUTED);
+
+        if let Some(previous_x) = breadcrumb_x {
+            assert!(
+                (breadcrumb.pos.x - previous_x).abs() <= 1.0,
+                "breadcrumb should remain left-aligned at {width}px"
+            );
+        } else {
+            breadcrumb_x = Some(breadcrumb.pos.x);
+        }
+
+        let count = text_position(&output, "2 matching file(s)");
+        assert!(
+            (count.y - breadcrumb.pos.y).abs() <= 1.0,
+            "folder count should share the breadcrumb row at {width}px"
+        );
+        assert!(
+            breadcrumb.pos.x + breadcrumb.galley.rect.width() <= count.x,
+            "breadcrumb should truncate before the folder count at {width}px"
+        );
+        assert!(
+            text_right(&output, "2 matching file(s)") > breadcrumb.pos.x,
+            "folder count should be placed on the right of the breadcrumb at {width}px"
+        );
+
+        let next_header = if width >= 820.0 {
+            Some("Size")
+        } else if width >= 740.0 {
+            Some("Type")
+        } else {
+            None
+        };
+        if let Some(next_header) = next_header {
+            let next_position = header_position(&output, next_header).unwrap();
+            let expected_right = next_position.x
+                - super::style::RESULTS_COLUMN_GAP
+                - 2.0 * super::style::RESULTS_CELL_PADDING;
+            assert!(
+                (text_right(&output, "2 matching file(s)") - expected_right).abs() <= 2.0,
+                "folder count should align to the Name-cell right padding at {width}px"
+            );
+        } else {
+            assert!(
+                text_right(&output, "2 matching file(s)") <= width,
+                "folder count should stay inside the viewport at {width}px"
+            );
+        }
+
+        let caret = ["v", ">"]
+            .into_iter()
+            .flat_map(|label| text_positions(&output, label))
+            .find(|position| (position.y - breadcrumb.pos.y).abs() <= 1.0)
+            .expect("folder row caret is drawn");
+        assert!(
+            caret.x < breadcrumb.pos.x,
+            "breadcrumb should start after the caret at {width}px"
+        );
+    }
+
+    let context = egui::Context::default();
+    crate::theme::apply(&context);
+    let mut state = initialized_state();
+    state.results_view = ResultsView::FolderTree;
+    let path = state.results[0].parent_folder.display().to_string();
+    let (output, _) = render_at_time(&context, &state, 1280.0, Vec::new(), Some(1.0));
+    let label_position = text_shape_with_fragment(&output, " > ").pos + egui::vec2(4.0, 4.0);
+    let _ = render_at_time(
+        &context,
+        &state,
+        1280.0,
+        vec![egui::Event::PointerMoved(label_position)],
+        Some(2.0),
+    );
+    let (tooltip_output, _) = render_at_time(&context, &state, 1280.0, Vec::new(), Some(3.0));
+    assert!(
+        !text_positions(&tooltip_output, &path).is_empty(),
+        "folder hover tooltip should show the full path"
+    );
 }
 
 #[test]
