@@ -276,6 +276,25 @@ fn folder_breadcrumb_job(ui: &egui::Ui, label: &str) -> egui::text::LayoutJob {
     job
 }
 
+fn folder_path_breadcrumb(path: &std::path::Path) -> String {
+    path.components()
+        .filter_map(|component| match component {
+            std::path::Component::Prefix(prefix) => Some(
+                prefix
+                    .as_os_str()
+                    .to_string_lossy()
+                    .trim_end_matches('\\')
+                    .to_owned(),
+            ),
+            std::path::Component::RootDir => None,
+            std::path::Component::CurDir => None,
+            std::path::Component::ParentDir => Some("..".to_owned()),
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+        })
+        .collect::<Vec<_>>()
+        .join(" > ")
+}
+
 fn draw_tree_node(
     ui: &mut egui::Ui,
     node: &FolderTreeNode,
@@ -287,7 +306,7 @@ fn draw_tree_node(
     table_width: f32,
     row_index: &mut usize,
 ) {
-    let (label, node) = compact_folder_chain(node);
+    let label = node.name.to_string_lossy().into_owned();
     let expanded = state.folder_is_expanded(&node.path);
     let style = results_row_style(
         ui,
@@ -329,7 +348,7 @@ fn draw_tree_node(
         let response = cell_ui
             .allocate_ui_with_layout(
                 egui::vec2(name_width, 22.0),
-                egui::Layout::left_to_right(egui::Align::Center),
+                egui::Layout::left_to_right(egui::Align::Min),
                 |name_ui| {
                     name_ui.set_min_width(name_width);
                     name_ui.add(
@@ -341,7 +360,7 @@ fn draw_tree_node(
                 },
             )
             .inner
-            .on_hover_text(node.path.display().to_string());
+            .on_hover_text(folder_path_breadcrumb(&node.path));
         if response.clicked() {
             actions.push(ApplicationAction::SelectTreeFolder(node.path.clone()));
         }
