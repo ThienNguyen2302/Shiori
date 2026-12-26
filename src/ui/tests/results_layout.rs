@@ -513,3 +513,217 @@ fn selected_zebra_and_hover_fills_cover_their_rows() {
     );
     assert!(has_rect_fill_at(&hovered_output, striped, hover_fill));
 }
+
+#[test]
+fn folder_tree_short_names_align_left_and_guides_use_actual_marker_bounds() {
+    let names = ["README.md", "SKILL.md", "url-reference.md"];
+
+    for width in [1280.0_f32, 900.0, 760.0, 440.0] {
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        let mut state = initialized_state();
+        state.results_view = ResultsView::FolderTree;
+
+        let entries: Vec<Entry> = names.iter().map(|name| entry(name, 7)).collect();
+        state.results = entries.clone();
+        state.total_results = entries.len() as u64;
+        state.selection = None;
+        let folder = entries[0].parent_folder.clone();
+        for summary in &mut state.folder_summaries {
+            if summary.path == folder {
+                summary.matching_files = entries.len() as u64;
+            }
+        }
+        state.store_folder_child_page(
+            &folder,
+            0,
+            QueryPage {
+                entries: entries.clone(),
+                total: entries.len() as u64,
+            },
+        );
+
+        let (output, _) = render(&context, &state, width, Vec::new());
+        let mut name_x_positions = Vec::new();
+        let guide_color = egui::Color32::from_rgb(148, 163, 184);
+
+        for (index, name) in names.into_iter().enumerate() {
+            let name_shape = text_shape_with_fragment(&output, name);
+            let name_y = name_shape.pos.y + name_shape.galley.rect.height() * 0.5;
+            let marker = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Circle(circle) if (circle.center.y - name_y).abs() <= 1.0 => {
+                        Some(circle)
+                    }
+                    _ => None,
+                })
+                .next()
+                .unwrap_or_else(|| panic!("{name} marker is drawn at {width}px"));
+            let gap = name_shape.pos.x - marker.center.x - marker.radius;
+
+            assert!(
+                (6.0..=32.0).contains(&gap),
+                "{name} has text-to-dot gap {gap}px at {width}px"
+            );
+            let fill = if index % 2 == 1 {
+                egui::Color32::WHITE
+            } else {
+                egui::Color32::from_rgb(248, 250, 252)
+            };
+            assert!(has_rect_fill_at(&output, name_shape.pos, fill));
+            name_x_positions.push(name_shape.pos.x);
+
+            let horizontal_tick = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == guide_color
+                            && (points[0].y - name_y).abs() <= 1.0
+                            && points[0].y == points[1].y =>
+                    {
+                        Some(points[1].x)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name} horizontal guide tick is drawn"));
+            assert!(
+                horizontal_tick < marker.center.x - marker.radius,
+                "horizontal tick ends at {horizontal_tick}, not before dot bounds at {width}px"
+            );
+        }
+
+        let first = name_x_positions[0];
+        assert!(
+            name_x_positions
+                .iter()
+                .all(|position| (*position - first).abs() <= 1.0),
+            "sibling file names are misaligned at {width}px: {name_x_positions:?}"
+        );
+        let caret_x = |folder_name: &str| {
+            let folder = text_shape_with_fragment(&output, folder_name);
+            text_positions(&output, "v")
+                .into_iter()
+                .find(|position| (position.y - folder.pos.y).abs() <= 1.0)
+                .expect("folder caret is drawn")
+                .x
+        };
+        let root_x = caret_x(r"C:\");
+        let child_x = caret_x("Library");
+        let grandchild_x = caret_x("deeply-nested-folder-name");
+        assert!((child_x - root_x - 20.0).abs() <= 1.0);
+        assert!((grandchild_x - child_x - 20.0).abs() <= 1.0);
+
+        let guide_lines: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.color == guide_color && stroke.width == 1.0 =>
+                {
+                    Some(*points)
+                }
+
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !guide_lines.is_empty(),
+            "paint-only tree guides must be drawn at {width}px"
+        );
+        let mut vertical_lines: Vec<_> = guide_lines
+            .iter()
+            .filter(|points| (points[0].y - points[1].y).abs() > 1.0)
+            .map(|points| points[0].x)
+            .collect();
+        vertical_lines.sort_by(|a, b| a.total_cmp(b));
+        vertical_lines.dedup_by(|a, b| (*a - *b).abs() <= 0.5);
+        assert!(
+            vertical_lines.windows(2).any(|pair| {
+                (pair[1] - pair[0]).abs() >= 19.5 && (pair[1] - pair[0]).abs() <= 20.5
+            }),
+            "20 px guide indentation is missing at {width}px: {vertical_lines:?}"
+        );
+        for clipped in &output.shapes {
+            if let egui::Shape::LineSegment { points, stroke } = &clipped.shape {
+                if stroke.color == guide_color {
+                    assert!(
+                        points
+                            .iter()
+                            .all(|point| clipped.clip_rect.contains(*point)),
+                        "guide extends outside the Name cell clip at {width}px"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn folder_tree_capped_depth_guides_do_not_overlap_the_file_marker() {
+    let context = egui::Context::default();
+    crate::theme::apply(&context);
+    let mut state = initialized_state();
+    state.results_view = ResultsView::FolderTree;
+    state.selection = None;
+    let mut file = entry("deep-file.jpg", 7);
+    file.parent_folder = PathBuf::from(r"C:\a\b\c\d\e\f\g\h\i");
+    file.full_path = file.parent_folder.join("deep-file.jpg");
+    state.results = vec![file.clone()];
+    state.total_results = 1;
+    let summaries = file
+        .parent_folder
+        .ancestors()
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|path| FolderSummary {
+            path: path.to_path_buf(),
+            path_key: path_key(path),
+            matching_files: u64::from(path == file.parent_folder),
+        })
+        .collect();
+    state.load_folder_summaries(summaries);
+    state.expand_ancestors_for_paths(std::slice::from_ref(&file.parent_folder));
+    state.store_folder_child_page(
+        &file.parent_folder,
+        0,
+        QueryPage {
+            entries: vec![file.clone()],
+            total: 1,
+        },
+    );
+
+    let (output, _) = render(&context, &state, 1280.0, Vec::new());
+    let name = text_shape_with_fragment(&output, "deep-file.jpg");
+    let y = name.pos.y + name.galley.rect.height() * 0.5;
+    let marker_left = output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Circle(circle) if (circle.center.y - y).abs() <= 1.0 => {
+                Some(circle.center.x - circle.radius)
+            }
+            _ => None,
+        })
+        .expect("deep file marker is drawn");
+    let mut vertical = Vec::new();
+    let mut ticks = 0;
+    for clipped in &output.shapes {
+        if let egui::Shape::LineSegment { points, stroke } = &clipped.shape {
+            if stroke.color != egui::Color32::from_rgb(148, 163, 184) {
+                continue;
+            }
+            if points[0].y < y && points[1].y > y {
+                vertical.push(points[0].x);
+                assert!(points[0].x < marker_left);
+            } else if (points[0].y - y).abs() <= 1.0 && points[0].y == points[1].y {
+                ticks += 1;
+                assert!(points[0].x < points[1].x && points[1].x < marker_left);
+            }
+        }
+    }
+    assert_eq!(ticks, 1);
+    assert!(!vertical.is_empty());
+    assert!(vertical.windows(2).all(|pair| pair[0] < pair[1]));
+}

@@ -1,17 +1,53 @@
 use super::{
     build_folder_tree, category_label, draw_split_row, format_modified, format_size, page_summary,
     ApplicationAction, ApplicationState, Entry, FolderTreeNode, ResultsView, ERROR_COLOR,
-    TREE_INDENT,
 };
 #[path = "results_style.rs"]
 mod style;
 use style::{
-    draw_grid_header, draw_styled_cell, draw_tree_guides, results_column_widths, results_columns,
-    results_row_style, results_table_width, ResultsColumns, ResultsRowStyle, RESULTS_BORDER,
+    draw_grid_header, draw_styled_cell, results_column_widths, results_columns, results_row_style,
+    results_table_width, ResultsColumns, ResultsRowStyle, RESULTS_BORDER, RESULTS_CELL_PADDING,
     RESULTS_COLUMN_GAP, RESULTS_MUTED, RESULTS_SURFACE, RESULTS_TEXT,
 };
 
 const RESULTS_TOOLBAR_RIGHT_WIDTH: f32 = 340.0;
+const TREE_INDENT_STEP: f32 = super::TREE_INDENT + 4.0;
+const TREE_GUIDE_COLOR: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
+
+fn tree_indent(depth: usize) -> f32 {
+    (depth as f32 * TREE_INDENT_STEP).min(126.0)
+}
+
+fn draw_tree_guides(ui: &egui::Ui, rect: egui::Rect, depth: usize, marker_left: f32) {
+    if depth == 0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    let pixels_per_point = ui.ctx().pixels_per_point();
+    let align = |value: f32| (value * pixels_per_point).round() / pixels_per_point;
+    let stroke = egui::Stroke::new(1.0, TREE_GUIDE_COLOR);
+
+    let end_x = ((marker_left * pixels_per_point).ceil() - 1.0) / pixels_per_point;
+    let mut last_x = None;
+    for level in 0..depth {
+        let x = align(rect.left() + 8.0 + RESULTS_CELL_PADDING + tree_indent(level));
+        if x >= end_x || last_x.is_some_and(|last| x <= last) {
+            break;
+        }
+        painter.line_segment(
+            [
+                egui::pos2(x, align(rect.top())),
+                egui::pos2(x, align(rect.bottom())),
+            ],
+            stroke,
+        );
+        last_x = Some(x);
+    }
+    if let Some(x) = last_x {
+        let y = align(rect.center().y);
+        painter.line_segment([egui::pos2(x, y), egui::pos2(end_x, y)], stroke);
+    }
+}
 
 pub(super) fn draw_results_toolbar(
     ui: &mut egui::Ui,
@@ -316,9 +352,8 @@ fn draw_tree_node(
     );
     let mut column_index = 0;
     draw_styled_cell(ui, widths[column_index], style, |cell_ui, rect| {
-        draw_tree_guides(cell_ui.painter(), rect, depth);
-        cell_ui.add_space((depth as f32 * TREE_INDENT).min(126.0));
-        if cell_ui
+        cell_ui.add_space(tree_indent(depth));
+        let caret_response = cell_ui
             .add_sized(
                 [18.0, 20.0],
                 egui::Button::new(
@@ -326,11 +361,11 @@ fn draw_tree_node(
                 )
                 .frame(false),
             )
-            .on_hover_text(if expanded { "Collapse" } else { "Expand" })
-            .clicked()
-        {
+            .on_hover_text(if expanded { "Collapse" } else { "Expand" });
+        if caret_response.clicked() {
             actions.push(ApplicationAction::ToggleTreeFolder(node.path.clone()));
         }
+        draw_tree_guides(cell_ui, rect, depth, caret_response.rect.left());
         cell_ui.add_space(4.0);
         let count = format!("{} matching file(s)", node.matching_files);
         let count_font = egui::FontId::proportional(10.0);
@@ -417,7 +452,7 @@ fn draw_tree_node(
     }
     for entry in &node.files {
         let style = results_row_style(ui, table_width, *row_index, state.result_selected(entry));
-        let indent = ((depth + 1) as f32 * TREE_INDENT).min(126.0);
+        let indent = tree_indent(depth + 1);
         draw_file_name_cell(
             ui,
             entry,
@@ -436,7 +471,7 @@ fn draw_tree_node(
     if state.folder_has_more_files(&node.path) {
         let style = results_row_style(ui, table_width, *row_index, false);
         draw_styled_cell(ui, widths[0], style, |cell_ui, _| {
-            cell_ui.add_space(((depth + 1) as f32 * TREE_INDENT).min(126.0));
+            cell_ui.add_space(tree_indent(depth + 1));
             if cell_ui.small_button("Load more files").clicked() {
                 actions.push(ApplicationAction::LoadMoreFolderChildren(node.path.clone()));
             }
@@ -497,25 +532,32 @@ fn draw_file_name_cell(
     actions: &mut Vec<ApplicationAction>,
 ) {
     draw_styled_cell(ui, width, style, |cell_ui, rect| {
-        if depth > 0 {
-            draw_tree_guides(cell_ui.painter(), rect, depth);
-        }
         cell_ui.add_space(indent);
         let (marker, _) = cell_ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
         cell_ui
             .painter()
             .circle_filled(marker.center(), 3.0, egui::Color32::from_rgb(2, 132, 199));
+        draw_tree_guides(cell_ui, rect, depth, marker.left());
         cell_ui.add_space(6.0);
         let name_width = cell_ui.available_width();
-        let response = cell_ui
-            .add_sized(
-                [name_width, 22.0],
-                egui::Button::new(entry.file_name.to_string_lossy().into_owned())
-                    .selected(state.result_selected(entry))
-                    .truncate()
-                    .frame(false),
-            )
-            .on_hover_text(entry.full_path.display().to_string());
+        let button = egui::Button::new(entry.file_name.to_string_lossy().into_owned())
+            .selected(state.result_selected(entry))
+            .truncate()
+            .frame(false);
+        let response = if depth > 0 {
+            cell_ui
+                .allocate_ui_with_layout(
+                    egui::vec2(name_width, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |name_ui| name_ui.add(button.min_size(egui::vec2(name_width, 22.0))),
+                )
+                .inner
+                .on_hover_text(entry.full_path.display().to_string())
+        } else {
+            cell_ui
+                .add_sized([name_width, 22.0], button)
+                .on_hover_text(entry.full_path.display().to_string())
+        };
         if response.clicked() {
             actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
         }

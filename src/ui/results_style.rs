@@ -105,27 +105,6 @@ pub(super) fn draw_grid_header(ui: &mut egui::Ui, headers: &[&str], widths: &[f3
     ui.end_row();
 }
 
-pub(super) fn draw_tree_guides(painter: &egui::Painter, rect: egui::Rect, depth: usize) {
-    let stroke = egui::Stroke::new(1.0, RESULTS_BORDER);
-    for level in 0..depth {
-        let x = rect.left() + RESULTS_CELL_PADDING + 8.0 + level as f32 * super::TREE_INDENT;
-        painter.line_segment(
-            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-            stroke,
-        );
-    }
-    if depth > 0 {
-        let x = rect.left() + RESULTS_CELL_PADDING + 8.0 + (depth - 1) as f32 * super::TREE_INDENT;
-        painter.line_segment(
-            [
-                egui::pos2(x, rect.center().y),
-                egui::pos2(x + 8.0, rect.center().y),
-            ],
-            stroke,
-        );
-    }
-}
-
 pub(super) fn results_row_style(
     ui: &egui::Ui,
     table_width: f32,

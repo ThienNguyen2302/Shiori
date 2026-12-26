@@ -2,10 +2,12 @@
 
 ## Scope
 
-Refine Folder Tree only in `src/ui/results.rs` and
-`src/ui/tests/results_layout.rs`. Keep Flat List rendering and behavior,
-Part 1/2, shared styles, `theme.rs`, dialogs, business logic, IDs, actions,
-tooltips, and two-axis scrolling unchanged.
+Refine Folder Tree in `src/ui/results.rs` and
+`src/ui/tests/results_layout.rs`. The user approved one narrow exception:
+remove only the obsolete tree-guide helper from `src/ui/results_style.rs`
+to avoid dead-code warnings. Keep Flat List rendering and behavior,
+Part 1/2, all shared style tokens, `theme.rs`, dialogs, business logic,
+IDs, actions, tooltips, and two-axis scrolling unchanged.
 
 ## Evidence and alternatives
 
