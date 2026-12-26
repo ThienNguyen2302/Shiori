@@ -187,6 +187,7 @@ ancestor folders down to every matching file, so a deep folder such as
 `C:\Users\HP\Screenshots` is never shown as a disconnected top-level root. The
 tree reflects every file matching the current mode and filters, loaded from
 the index in pages rather than from the full result list.
+The toolbar's Previous/Next controls and page summary appear only in Flat List.
 
 - Scanning another folder on the same drive merges into the existing tree
   without rescanning the whole drive or dropping existing branches.
