@@ -42,12 +42,13 @@ fn text_shape<'a>(output: &'a egui::FullOutput, text: &str) -> &'a egui::epaint:
 
 fn assert_centered_text(output: &egui::FullOutput, text: &str, width: f32) -> f32 {
     let shape = text_shape(output, text);
-    let right = shape.pos.x + shape.galley.rect.width();
-    let center = shape.pos.x + shape.galley.rect.width() / 2.0;
+    let left = shape.pos.x + shape.galley.rect.left();
+    let right = shape.pos.x + shape.galley.rect.right();
+    let center = shape.pos.x + shape.galley.rect.center().x;
     assert!((center - width / 2.0).abs() < 12.0);
-    assert!(shape.pos.x >= 16.0);
+    assert!(left >= 16.0);
     assert!(right <= width - 16.0);
-    shape.pos.x
+    left
 }
 
 #[test]
@@ -334,6 +335,7 @@ fn dialogs_bound_painted_text_at_each_supported_width() {
     for width in WIDTHS {
         let context = dialog_context();
         let state = scan_state();
+        let _ = render_dialogs(&context, &state, width, Vec::new());
         let (output, actions) = render_dialogs(&context, &state, width, Vec::new());
         assert!(actions.is_empty());
         assert_window_is_inside_screen(&context, "Confirm scan", width);
@@ -354,6 +356,7 @@ fn dialogs_bound_painted_text_at_each_supported_width() {
 
         let context = dialog_context();
         let state = progress_state(u64::MAX, unicode_path.clone());
+        let _ = render_dialogs(&context, &state, width, Vec::new());
         let (output, actions) = render_dialogs(&context, &state, width, Vec::new());
         assert!(actions.is_empty());
         assert_window_is_inside_screen(&context, "Scanning", width);
@@ -395,10 +398,7 @@ fn dialogs_bound_painted_text_at_each_supported_width() {
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(shape)
-                    if shape.fill == context.style().visuals.extreme_bg_color
-                        && (shape.rect.height() - 18.0).abs() < 1.0 =>
-                {
+                egui::Shape::Rect(shape) if (shape.rect.height() - 18.0).abs() < 1.0 => {
                     Some(shape.rect)
                 }
                 _ => None,
@@ -409,6 +409,7 @@ fn dialogs_bound_painted_text_at_each_supported_width() {
         for count in [0, 999, 1_000_000, u64::MAX] {
             let context = dialog_context();
             let state = progress_state(count, unicode_path.clone());
+            let _ = render_dialogs(&context, &state, width, Vec::new());
             let (output, _) = render_dialogs(&context, &state, width, Vec::new());
             let current_count = format!("{count} entries/directories visited.");
             let count_shape = exact_text_shape(&output, &current_count);
@@ -418,10 +419,7 @@ fn dialogs_bound_painted_text_at_each_supported_width() {
                 .shapes
                 .iter()
                 .filter_map(|clipped| match &clipped.shape {
-                    egui::Shape::Rect(shape)
-                        if shape.fill == context.style().visuals.extreme_bg_color
-                            && (shape.rect.height() - 18.0).abs() < 1.0 =>
-                    {
+                    egui::Shape::Rect(shape) if (shape.rect.height() - 18.0).abs() < 1.0 => {
                         Some(shape.rect)
                     }
                     _ => None,
@@ -434,6 +432,7 @@ fn dialogs_bound_painted_text_at_each_supported_width() {
 
         let context = dialog_context();
         let state = notice_state("File no longer available.".to_owned());
+        let _ = render_dialogs(&context, &state, width, Vec::new());
         let (output, actions) = render_dialogs(&context, &state, width, Vec::new());
         assert!(actions.is_empty());
         assert_window_is_inside_screen(&context, "File no longer available", width);
@@ -456,6 +455,7 @@ fn path_tooltip_keeps_complete_unicode_text_and_count_rows_are_stable() {
     let width = 440.0;
     let context = dialog_context();
     let state = progress_state(999, PathBuf::from(&path));
+    let _ = render_dialogs(&context, &state, width, Vec::new());
     let (output, _) = render_dialogs(&context, &state, width, Vec::new());
     let path_shape = output
         .shapes
@@ -562,7 +562,10 @@ fn scan_popup_does_not_move_when_paths_grow_from_one_row_to_two() {
             .memory(|m| m.area_rect(egui::Id::new("Scanning")))
             .unwrap();
         let after_cancel = exact_text_shape(&after, "Cancel").pos;
-        assert!((before_rect.height() - after_rect.height()).abs() < 0.5);
+        assert!(
+            (before_rect.height() - after_rect.height()).abs() < 0.5,
+            "popup height changed at {width}px: {before_rect:?} -> {after_rect:?}"
+        );
         assert!((before_rect.top() - after_rect.top()).abs() < 0.5);
         assert!((before_cancel.y - after_cancel.y).abs() < 0.5);
     }

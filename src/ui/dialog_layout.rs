@@ -59,7 +59,10 @@ pub(super) fn path_label(ui: &mut egui::Ui, path: &str) -> egui::Response {
         .allocate_ui_with_layout(
             egui::vec2(width, height),
             egui::Layout::top_down(egui::Align::Min),
-            |ui| ui.add(egui::Label::new(job).wrap()),
+            |ui| {
+                ui.set_min_height(height);
+                ui.add(egui::Label::new(job).wrap())
+            },
         )
         .inner;
     path_tooltip(response, path)
@@ -91,18 +94,20 @@ pub(super) fn path_tooltip(response: egui::Response, text: &str) -> egui::Respon
     let screen = ctx.screen_rect();
     let id = response.id.with("scrollable-path-tooltip");
     let pointer = ctx.input(|input| input.pointer.hover_pos());
+    let pointer_action_on_response = pointer.is_some_and(|pos| {
+        response.rect.contains(pos)
+            && ctx.input(|input| input.pointer.any_pressed() || input.pointer.any_released())
+    });
     let previous = ctx.data(|data| data.get_temp::<egui::Rect>(id));
     let mut open = previous.is_some_and(|rect| {
         pointer.is_some_and(|pos| {
             response.rect.expand(4.0).contains(pos) || rect.expand(4.0).contains(pos)
         })
     });
-    if pointer.is_some_and(|pos| response.rect.contains(pos))
-        && ctx.input(|input| input.pointer.any_pressed())
-    {
+    if pointer_action_on_response {
         open = false;
     }
-    if !open {
+    if !open && !pointer_action_on_response {
         response.clone().on_hover_ui(|ui| {
             ui.set_max_width((dialog_max_width(screen.width()) - 16.0).max(0.0));
             let job = wrapped_job(ui, text, ui.available_width());
