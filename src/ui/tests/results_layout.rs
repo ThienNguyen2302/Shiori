@@ -443,6 +443,49 @@ fn result_text_stays_inside_its_clip_and_rows_keep_alignment() {
 }
 
 #[test]
+fn toolbar_pagination_is_only_available_in_flat_list() {
+    for width in [1280.0_f32, 900.0, 760.0, 440.0] {
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        let mut state = initialized_state();
+        state.total_results = u64::from(crate::ui::PAGE_SIZE) * 3;
+        state.page_index = 1;
+        state.results_view = ResultsView::FolderTree;
+        let (output, actions) = render(&context, &state, width, Vec::new());
+        for label in ["Previous", "Next", super::page_summary(&state).as_str()] {
+            assert!(
+                text_positions(&output, label).is_empty(),
+                "{label} must be hidden in Folder Tree at {width}px"
+            );
+        }
+        assert!(actions.is_empty());
+
+        state.results_view = ResultsView::FlatList;
+        let (output, _) = render(&context, &state, width, Vec::new());
+        for label in ["Previous", "Next", super::page_summary(&state).as_str()] {
+            assert_eq!(text_positions(&output, label).len(), 1);
+            assert!(
+                text_position(&output, label).x >= 0.0 && text_right(&output, label) <= width,
+                "{label} must fit in Flat List at {width}px"
+            );
+        }
+        assert!(matches!(
+            click_text(&context, &state, width, "Previous").as_slice(),
+            [ApplicationAction::PreviousPage]
+        ));
+        assert!(matches!(
+            click_text(&context, &state, width, "Next").as_slice(),
+            [ApplicationAction::NextPage]
+        ));
+
+        state.page_index = 0;
+        assert!(click_text(&context, &state, width, "Previous").is_empty());
+        state.page_index = state.last_page_index();
+        assert!(click_text(&context, &state, width, "Next").is_empty());
+    }
+}
+
+#[test]
 fn toolbar_actions_dispatch_only_when_enabled() {
     let cases = [
         ("Open", 0),

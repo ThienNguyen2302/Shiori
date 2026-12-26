@@ -72,6 +72,9 @@ pub(super) fn draw_results_toolbar(
                     });
                 },
                 |ui, actions| {
+                    if state.results_view != ResultsView::FlatList {
+                        return;
+                    }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.scope(|ui| {
