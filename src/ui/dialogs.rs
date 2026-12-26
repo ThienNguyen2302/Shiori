@@ -1,7 +1,22 @@
+use super::dialog_layout::{
+    dialog_max_width, path_label, path_tooltip, stable_count_label, wrapped_label,
+};
 use super::{
     mode_label, ActiveJob, AdminStatus, ApplicationAction, ApplicationState, Mode, ScanScope,
     ScanTarget, CONSENT_COPY, ERROR_COLOR,
 };
+
+fn dialog_content_width(context: &egui::Context) -> f32 {
+    (dialog_max_width(context.screen_rect().width()) - 16.0).max(0.0)
+}
+
+fn bound_dialog<'open>(
+    window: egui::Window<'open>,
+    context: &egui::Context,
+) -> egui::Window<'open> {
+    let width = dialog_content_width(context);
+    window.default_width(width).max_width(width).constrain(true)
+}
 
 pub(super) fn draw_top_bar(
     ui: &mut egui::Ui,
@@ -109,28 +124,30 @@ pub(super) fn draw_top_bar(
                                 .color(egui::Color32::from_rgb(148, 163, 184)),
                         );
                     }
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgb(241, 245, 249))
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            egui::Color32::from_rgb(226, 232, 240),
-                        ))
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.add_sized(
-                                [chip_width - 18.0, 18.0],
-                                egui::Label::new(
-                                    egui::RichText::new(&shortened)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(egui::Color32::from_rgb(51, 65, 85)),
-                                )
-                                .truncate(),
-                            );
-                        })
-                        .response
-                        .on_hover_text(&target);
+                    path_tooltip(
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgb(241, 245, 249))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgb(226, 232, 240),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.add_sized(
+                                    [chip_width - 18.0, 18.0],
+                                    egui::Label::new(
+                                        egui::RichText::new(&shortened)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(egui::Color32::from_rgb(51, 65, 85)),
+                                    )
+                                    .truncate(),
+                                );
+                            })
+                            .response,
+                        &target,
+                    );
                 },
             );
         }
@@ -185,13 +202,15 @@ pub(super) fn draw_scan_confirmation(
     }
 
     let mut open = true;
-    egui::Window::new("Confirm scan")
+    bound_dialog(egui::Window::new("Confirm scan"), context)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .open(&mut open)
         .show(context, |ui| {
-            ui.set_min_width(260.0);
+            let width = dialog_content_width(context);
+            ui.set_min_width(260.0_f32.min(width));
+            ui.set_width(width);
             ui.label("Choose how to run this scan:");
             ui.add_space(8.0);
             ui.vertical_centered_justified(|ui| {
@@ -243,12 +262,14 @@ pub(super) fn draw_scan_progress_popup(
         .join(", ");
     let cancel_enabled = state.scan_cancel_controls_enabled();
     let mut open = true;
-    egui::Window::new("Scanning")
+    let width = dialog_content_width(context);
+    bound_dialog(egui::Window::new("Scanning"), context)
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(context, |ui| {
+            ui.set_width(width);
             ui.horizontal(|ui| {
                 ui.heading(format!("Scanning {} mode", mode_label(*mode)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -260,18 +281,26 @@ pub(super) fn draw_scan_progress_popup(
                     }
                 });
             });
-            ui.label(format!("Target: {target}"));
+            path_label(ui, &format!("Target: {target}"));
             // The scanner reports no total, so the bar pulses instead of showing a percentage.
             let pulse = (ui.input(|input| input.time).sin() * 0.5 + 0.5) as f32;
-            ui.add(egui::ProgressBar::new(pulse).animate(true));
-            ui.label(format!("{count} entries/directories visited."));
-            ui.label(format!(
-                "Current directory: {}",
-                current_directory
-                    .as_deref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "starting".to_owned())
-            ));
+            let progress_width = ui.available_width();
+            ui.add(
+                egui::ProgressBar::new(pulse)
+                    .desired_width(progress_width)
+                    .animate(true),
+            );
+            stable_count_label(ui, *count);
+            path_label(
+                ui,
+                &format!(
+                    "Current directory: {}",
+                    current_directory
+                        .as_deref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "starting".to_owned())
+                ),
+            );
             if *cancel_requested {
                 ui.label("Cancelling; waiting for the scan to stop...");
             }
@@ -298,13 +327,20 @@ pub(super) fn draw_missing_file_notice(
     };
 
     let mut open = true;
-    egui::Window::new("File no longer available")
+    let width = dialog_content_width(context);
+    bound_dialog(egui::Window::new("File no longer available"), context)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .open(&mut open)
         .show(context, |ui| {
-            ui.label(notice);
+            ui.set_width(width);
+            egui::ScrollArea::vertical()
+                .id_salt("missing-file-notice-scroll")
+                .max_height((context.screen_rect().height() - 160.0).max(0.0))
+                .show(ui, |ui| {
+                    wrapped_label(ui, notice);
+                });
             if ui.button("Dismiss").clicked() {
                 actions.push(ApplicationAction::DismissMissingFileNotice);
             }
@@ -350,7 +386,7 @@ fn draw_admin_status(ui: &mut egui::Ui, status: &AdminStatus) {
         })
         .response;
     if let AdminStatus::Unknown(message) = status {
-        response.on_hover_text(message.as_str());
+        path_tooltip(response, message);
     }
 }
 

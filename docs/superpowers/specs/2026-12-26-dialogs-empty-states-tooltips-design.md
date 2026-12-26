@@ -51,8 +51,8 @@ logic themselves.
   stays aligned below it.
 - **Admin status hover message**: wrapped using the same width cap.
 - **Empty state**: uses `centered_empty_state`. While the active mode is
-  scanning and has no results yet, the hint reads "Scanning… results appear
-  here as they are indexed". Otherwise the existing "No indexed results match
+  scanning and has no results yet, the hint reads "Scanning… Results update
+  after a successful scan." Otherwise the existing "No indexed results match
   the current filters." and "This mode has no indexed results yet…" messages
   remain. Switching views or filters must not cause the block to jump.
 - **Tooltips**: `on_hover_text` calls for long paths become `on_hover_ui`

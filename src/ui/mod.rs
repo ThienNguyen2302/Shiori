@@ -23,6 +23,7 @@ use crate::theme;
 mod app;
 mod controls;
 mod controls_style;
+mod dialog_layout;
 mod dialogs;
 mod icons;
 mod reducer;

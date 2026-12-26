@@ -1,3 +1,4 @@
+use super::dialog_layout::{centered_empty_state, path_tooltip};
 use super::{
     build_folder_tree, category_label, draw_split_row, format_modified, format_size, page_summary,
     ApplicationAction, ApplicationState, Entry, FolderTreeNode, ResultsView, ERROR_COLOR,
@@ -191,11 +192,24 @@ pub(super) fn draw_results(
     actions: &mut Vec<ApplicationAction>,
 ) {
     if state.results.is_empty() {
-        ui.label(if state.mode_scanned(state.active_mode) {
-            "No indexed results match the current filters."
+        let scanning_current_mode = matches!(
+            &state.active_job,
+            Some(super::ActiveJob::Scan { mode, .. }) if *mode == state.active_mode
+        );
+        let (title, hint) = if scanning_current_mode {
+            ("Scanning… Results update after a successful scan.", "")
+        } else if state.mode_scanned(state.active_mode) {
+            (
+                "No indexed results match the current filters.",
+                "Try changing or clearing the filters.",
+            )
         } else {
-            "This mode has no indexed results yet. Start its scan explicitly when ready."
-        });
+            (
+                "This mode has no indexed results yet. Start its scan explicitly when ready.",
+                "Choose a scan target when you are ready.",
+            )
+        };
+        centered_empty_state(ui, title, hint);
         return;
     }
 
@@ -397,8 +411,8 @@ fn draw_tree_node(
                     )
                 },
             )
-            .inner
-            .on_hover_text(folder_path_breadcrumb(&node.path));
+            .inner;
+        let response = path_tooltip(response, &folder_path_breadcrumb(&node.path));
         if response.clicked() {
             actions.push(ApplicationAction::SelectTreeFolder(node.path.clone()));
         }
@@ -508,12 +522,11 @@ fn draw_flat_list(
                     let folder_width = widths[column_index];
                     draw_styled_cell(ui, folder_width, style, |cell_ui, _| {
                         let folder = entry.parent_folder.display().to_string();
-                        cell_ui
-                            .add(
-                                egui::Label::new(egui::RichText::new(folder.clone()).monospace())
-                                    .truncate(),
-                            )
-                            .on_hover_text(folder);
+                        let response = cell_ui.add(
+                            egui::Label::new(egui::RichText::new(folder.clone()).monospace())
+                                .truncate(),
+                        );
+                        path_tooltip(response, &folder);
                     });
                     column_index += 1;
                 }
@@ -555,12 +568,11 @@ fn draw_file_name_cell(
                     |name_ui| name_ui.add(button),
                 )
                 .inner
-                .on_hover_text(entry.full_path.display().to_string())
         } else {
-            cell_ui
-                .add_sized([name_width, 22.0], button)
-                .on_hover_text(entry.full_path.display().to_string())
+            cell_ui.add_sized([name_width, 22.0], button)
         };
+        let path = entry.full_path.display().to_string();
+        let response = path_tooltip(response, &path);
         if response.clicked() {
             actions.push(ApplicationAction::SelectResult(entry.full_path.clone()));
         }
@@ -626,9 +638,9 @@ fn draw_metadata_cells(
             )
         };
         draw_styled_cell(ui, widths[*column_index], style, |cell_ui, _| {
-            cell_ui
-                .add(egui::Label::new(file_type).truncate())
-                .on_hover_text(entry.full_path.display().to_string());
+            let response = cell_ui.add(egui::Label::new(file_type).truncate());
+            let path = entry.full_path.display().to_string();
+            path_tooltip(response, &path);
         });
         *column_index += 1;
     }
