@@ -383,7 +383,7 @@ fn draw_tree_node(
         let response = cell_ui
             .allocate_ui_with_layout(
                 egui::vec2(name_width, 22.0),
-                egui::Layout::left_to_right(egui::Align::Min),
+                egui::Layout::left_to_right(egui::Align::Center),
                 |name_ui| {
                     name_ui.set_min_width(name_width);
                     name_ui.add(
@@ -549,7 +549,7 @@ fn draw_file_name_cell(
                 .allocate_ui_with_layout(
                     egui::vec2(name_width, 22.0),
                     egui::Layout::left_to_right(egui::Align::Center),
-                    |name_ui| name_ui.add(button.min_size(egui::vec2(name_width, 22.0))),
+                    |name_ui| name_ui.add(button),
                 )
                 .inner
                 .on_hover_text(entry.full_path.display().to_string())
