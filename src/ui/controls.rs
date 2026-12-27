@@ -227,10 +227,12 @@ fn draw_search_group(
                     })
                     .hint_text("Name, extension, or path"),
             );
-            let icon_rect = egui::Rect::from_center_size(
-                egui::pos2(response.rect.left() + 13.0, response.rect.center().y),
-                egui::vec2(14.0, 14.0),
+            let icon_slot = egui::Rect::from_min_max(
+                egui::pos2(response.rect.left() - 26.0, response.rect.top()),
+                egui::pos2(response.rect.left(), response.rect.bottom()),
             );
+            let icon_rect =
+                egui::Rect::from_center_size(icon_slot.center(), egui::vec2(14.0, 14.0));
             icons::paint_magnifier(ui.painter(), icon_rect, controls_style::SLATE_500);
             if response.changed() {
                 actions.push(ApplicationAction::SetSearch(search));
