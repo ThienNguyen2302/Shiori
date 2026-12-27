@@ -299,7 +299,7 @@ fn path_tooltip_file_clicks_and_context_menu_keep_actions() {
             vec![event(egui::PointerButton::Secondary, true)],
             Some(5.0),
         );
-        let (output, actions) = render_at_time(
+        let (_, actions) = render_at_time(
             &context,
             &state,
             900.0,
@@ -309,6 +309,10 @@ fn path_tooltip_file_clicks_and_context_menu_keep_actions() {
         assert!(actions
             .iter()
             .any(|action| matches!(action, ApplicationAction::SelectResult(_))));
-        assert!(!text_positions(&output, "Open with…").is_empty());
+        let (output, _) = render_at_time(&context, &state, 900.0, Vec::new(), Some(5.2));
+        assert!(
+            !text_positions(&output, "Open with…").is_empty(),
+            "context menu missing in {view:?}"
+        );
     }
 }
