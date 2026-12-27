@@ -349,3 +349,97 @@ fn filter_controls_do_not_clip_at_the_right_edge() {
         );
     }
 }
+
+#[test]
+fn search_magnifier_is_inside_left_padding_and_vertically_centered() {
+    for width in [1280.0_f32, 900.0, 760.0, 440.0] {
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        let state = initialized_state(Mode::Media);
+        let (output, actions) = render(&context, &state, width, vec![]);
+        assert!(actions.is_empty());
+        let frame = input_frame_rects(&output)[0];
+        let icon = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Circle(circle)
+                    if circle.stroke.color == controls_style::SLATE_500
+                        && (circle.radius - 14.0 * 0.32).abs() < 0.1
+                        && frame.contains(circle.center) =>
+                {
+                    Some(circle)
+                }
+                _ => None,
+            })
+            .expect("search magnifier circle is inside the search frame");
+        let slot_center_x = frame.left() + f32::from(controls_style::SEARCH_PADDING_X) + 13.0;
+        assert!(
+            (icon.center.x - (slot_center_x - 14.0 * 0.08)).abs() <= 2.0,
+            "icon must be centered in the reserved left margin: {:?}, {frame:?}",
+            icon.center
+        );
+        assert!(
+            (icon.center.y - (frame.center().y - 14.0 * 0.08)).abs() <= 2.0,
+            "icon must be vertically centered: {:?}, {frame:?}",
+            icon.center
+        );
+        let hint = text_position(&output, SEARCH_PLACEHOLDER).expect("hint is visible");
+        assert!(
+            icon.center.x + icon.radius < hint.x,
+            "icon must not overlap hint"
+        );
+    }
+}
+
+#[test]
+fn target_and_folder_scope_each_show_one_path_tooltip() {
+    let path = PathBuf::from(format!("C:\\Library\\{}", "long-folder".repeat(12)));
+    let full = path.display().to_string();
+    for target_index in 0..2 {
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        context.style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut state = initialized_state(Mode::Media);
+        state.scan_target = ScanTarget::Custom(path.clone());
+        state.parent_filter = Some(path.clone());
+        let (output, _) = render(&context, &state, 1280.0, vec![]);
+        let mut positions: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.job.text == full => Some(shape.pos),
+                _ => None,
+            })
+            .collect();
+        positions.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert_eq!(positions.len(), 2, "both inline paths must be present");
+        let pos = positions[target_index] + egui::vec2(2.0, 2.0);
+        let _ = render(
+            &context,
+            &state,
+            1280.0,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        let (output, actions) = render(&context, &state, 1280.0, vec![]);
+        assert!(actions.is_empty());
+        let tooltip_count = output
+            .shapes
+            .iter()
+            .filter(|clipped| {
+                matches!(
+                    &clipped.shape,
+                    egui::Shape::Text(shape)
+                        if shape.galley.job.text == full && !shape.galley.elided
+                )
+            })
+            .count();
+        assert_eq!(
+            tooltip_count, 1,
+            "chip {target_index} must show one tooltip"
+        );
+    }
+}

@@ -1,4 +1,4 @@
-use super::dialog_layout::{centered_empty_state, path_tooltip};
+use super::dialog_layout::{centered_empty_state, path_display_label, path_tooltip};
 use super::{
     build_folder_tree, category_label, draw_split_row, format_modified, format_size, page_summary,
     ApplicationAction, ApplicationState, Entry, FolderTreeNode, ResultsView, ERROR_COLOR,
@@ -530,10 +530,10 @@ fn draw_flat_list(
                     let folder_width = widths[column_index];
                     draw_styled_cell(ui, folder_width, style, |cell_ui, _| {
                         let folder = entry.parent_folder.display().to_string();
-                        let response = cell_ui.add(
+                        let response = cell_ui.add(path_display_label(
                             egui::Label::new(egui::RichText::new(folder.clone()).monospace())
                                 .truncate(),
-                        );
+                        ));
                         path_tooltip(response, &folder);
                     });
                     column_index += 1;
