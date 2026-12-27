@@ -84,7 +84,7 @@ pub(super) fn draw_grid_header(ui: &mut egui::Ui, headers: &[&str], widths: &[f3
             .rect_filled(rect, egui::CornerRadius::ZERO, RESULTS_SURFACE);
         ui.painter().line_segment(
             [rect.left_bottom(), rect.right_bottom()],
-            egui::Stroke::new(1.0, RESULTS_BORDER),
+            egui::Stroke::new(1.0_f32, RESULTS_BORDER),
         );
         let inner = rect.shrink2(egui::vec2(RESULTS_CELL_PADDING, 3.0));
         let mut cell_ui = ui.new_child(
@@ -141,7 +141,7 @@ pub(super) fn draw_styled_cell(
         .rect_filled(rect, egui::CornerRadius::ZERO, fill);
     ui.painter().line_segment(
         [rect.left_bottom(), rect.right_bottom()],
-        egui::Stroke::new(1.0, RESULTS_DIVIDER),
+        egui::Stroke::new(1.0_f32, RESULTS_DIVIDER),
     );
     let content_rect = rect.shrink2(egui::vec2(RESULTS_CELL_PADDING, 3.0));
     let mut cell_ui = ui.new_child(

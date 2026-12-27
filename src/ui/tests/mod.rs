@@ -16,6 +16,7 @@ use super::{
 };
 
 mod controls_layout;
+mod dialog_layout;
 mod header;
 
 fn drives() -> Vec<PathBuf> {

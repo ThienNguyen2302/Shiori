@@ -4,6 +4,9 @@ use crate::paths::path_key;
 use crate::scanner::{Category, Mode};
 use std::path::PathBuf;
 
+#[path = "path_tooltip.rs"]
+mod path_tooltip_tests;
+
 fn entry(name: &str, size_bytes: u64) -> Entry {
     let full_path = PathBuf::from(format!(
         r"C:\Library\deeply-nested-folder-name-that-must-truncate-cleanly\{name}"
