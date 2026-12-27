@@ -32,7 +32,7 @@ pub(super) fn path_display_label(label: egui::Label) -> impl egui::Widget {
         if ui.is_rect_visible(response.rect) {
             let color = ui.visuals().text_color();
             let underline = if response.has_focus() || response.highlighted() {
-                egui::Stroke::new(1.0, color)
+                egui::Stroke::new(1.0_f32, color)
             } else {
                 egui::Stroke::NONE
             };

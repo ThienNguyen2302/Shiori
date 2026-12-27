@@ -373,8 +373,7 @@ fn search_magnifier_is_inside_left_padding_and_vertically_centered() {
                 _ => None,
             })
             .expect("search magnifier circle is inside the search frame");
-        let slot_center_x =
-            frame.left() + f32::from(controls_style::SEARCH_PADDING_X) + 13.0;
+        let slot_center_x = frame.left() + f32::from(controls_style::SEARCH_PADDING_X) + 13.0;
         assert!(
             (icon.center.x - (slot_center_x - 14.0 * 0.08)).abs() <= 2.0,
             "icon must be centered in the reserved left margin: {:?}, {frame:?}",
@@ -386,7 +385,10 @@ fn search_magnifier_is_inside_left_padding_and_vertically_centered() {
             icon.center
         );
         let hint = text_position(&output, SEARCH_PLACEHOLDER).expect("hint is visible");
-        assert!(icon.center.x + icon.radius < hint.x, "icon must not overlap hint");
+        assert!(
+            icon.center.x + icon.radius < hint.x,
+            "icon must not overlap hint"
+        );
     }
 }
 
