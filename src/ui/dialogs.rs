@@ -211,21 +211,24 @@ pub(super) fn draw_scan_confirmation(
             let width = dialog_content_width(context);
             ui.set_min_width(260.0_f32.min(width));
             ui.set_width(width);
+            ui.add_space(4.0);
             ui.label("Choose how to run this scan:");
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             ui.vertical_centered_justified(|ui| {
+                ui.spacing_mut().button_padding.y = 7.0;
                 if ui.button("Full Scan (Administrator)").clicked() {
                     actions.push(ApplicationAction::ConfirmAdminScan);
                 }
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 if ui.button("Standard Scan").clicked() {
                     actions.push(ApplicationAction::ConfirmStandardScan);
                 }
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 if ui.button("Cancel").clicked() {
                     actions.push(ApplicationAction::CancelScanPrompt);
                 }
             });
+            ui.add_space(4.0);
         });
     if !open {
         actions.push(ApplicationAction::CancelScanPrompt);
@@ -281,16 +284,20 @@ pub(super) fn draw_scan_progress_popup(
                     }
                 });
             });
+            ui.add_space(4.0);
             path_label(ui, &format!("Target: {target}"));
+            ui.add_space(4.0);
             // The scanner reports no total, so the bar pulses instead of showing a percentage.
             let pulse = (ui.input(|input| input.time).sin() * 0.5 + 0.5) as f32;
-            let progress_width = ui.available_width();
+            let progress_width = (ui.available_width() - 12.0).max(0.0);
             ui.add(
                 egui::ProgressBar::new(pulse)
                     .desired_width(progress_width)
                     .animate(true),
             );
+            ui.add_space(4.0);
             stable_count_label(ui, *count);
+            ui.add_space(4.0);
             path_label(
                 ui,
                 &format!(
@@ -304,12 +311,14 @@ pub(super) fn draw_scan_progress_popup(
             if *cancel_requested {
                 ui.label("Cancelling; waiting for the scan to stop...");
             }
+            ui.add_space(4.0);
             if ui
                 .add_enabled(cancel_enabled, egui::Button::new("Cancel"))
                 .clicked()
             {
                 open = false;
             }
+            ui.add_space(4.0);
         });
     if let Some(action) = scan_popup_close_action(open) {
         actions.push(action);

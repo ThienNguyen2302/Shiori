@@ -684,3 +684,96 @@ fn dialog_buttons_keep_their_actions_at_each_supported_width() {
         ));
     }
 }
+
+fn painted_button_rect(output: &egui::FullOutput, text: &str) -> egui::Rect {
+    let shape = exact_text_shape(output, text);
+    let text_rect = egui::Rect::from_min_size(shape.pos, shape.galley.size());
+    output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect)
+                if rect.rect.contains_rect(text_rect) && rect.rect.height() < 80.0 =>
+            {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+        .min_by(|a, b| a.area().total_cmp(&b.area()))
+        .unwrap_or_else(|| panic!("missing button background: {text}"))
+}
+
+#[test]
+fn confirmation_has_spacious_full_width_actions() {
+    for width in WIDTHS {
+        let context = dialog_context();
+        let state = scan_state();
+        for _ in 0..3 {
+            let _ = render_dialogs(&context, &state, width, Vec::new());
+        }
+        let (output, actions) = render_dialogs(&context, &state, width, Vec::new());
+        assert!(actions.is_empty());
+        assert_window_is_inside_screen(&context, "Confirm scan", width);
+        let window = context
+            .memory(|memory| memory.area_rect(egui::Id::new("Confirm scan")))
+            .expect("Confirm scan window is registered");
+        let prompt = exact_text_shape(&output, "Choose how to run this scan:");
+        let buttons = [
+            painted_button_rect(&output, "Full Scan (Administrator)"),
+            painted_button_rect(&output, "Standard Scan"),
+            painted_button_rect(&output, "Cancel"),
+        ];
+        let prompt_bottom = prompt.pos.y + prompt.galley.size().y;
+        assert!(buttons[0].top() - prompt_bottom >= 16.0);
+        for pair in buttons.windows(2) {
+            assert!(pair[1].top() - pair[0].bottom() >= 11.0);
+            assert!((pair[0].left() - pair[1].left()).abs() < 0.5);
+            assert!((pair[0].right() - pair[1].right()).abs() < 0.5);
+        }
+        assert!(buttons[0].width() > 200.0);
+        assert!(buttons[0].left() - window.left() <= 16.0);
+        assert!(window.right() - buttons[0].right() <= 16.0);
+    }
+}
+
+#[test]
+fn scanning_progress_has_an_inset_bar_and_aligned_cancel() {
+    for width in WIDTHS {
+        let context = dialog_context();
+        let state = progress_state(123, PathBuf::from(r"C:\Photos"));
+        for _ in 0..3 {
+            let _ = render_dialogs(&context, &state, width, Vec::new());
+        }
+        let (output, actions) = render_dialogs(&context, &state, width, Vec::new());
+        assert!(actions.is_empty());
+        assert_window_is_inside_screen(&context, "Scanning", width);
+        let window = context
+            .memory(|memory| memory.area_rect(egui::Id::new("Scanning")))
+            .expect("Scanning window is registered");
+        let bar = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if shape.fill == context.style().visuals.extreme_bg_color
+                        && (shape.rect.height() - 18.0).abs() < 1.0
+                        && shape.rect.width() > 96.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .expect("progress bar track is painted");
+        let target = exact_text_shape(&output, r"Target: C:\Photos");
+        let count = exact_text_shape(&output, "123 entries/directories visited.");
+        let current = exact_text_shape(&output, r"Current directory: C:\Photos");
+        let cancel = painted_button_rect(&output, "Cancel");
+        assert!(window.right() - bar.right() >= 16.0);
+        assert!((cancel.left() - target.pos.x).abs() < 2.0);
+        assert!(bar.top() > target.pos.y + target.galley.size().y);
+        assert!(count.pos.y > bar.bottom());
+        assert!(current.pos.y > count.pos.y + count.galley.size().y);
+        assert!(cancel.top() > current.pos.y + current.galley.size().y);
+        assert!(window.bottom() - cancel.bottom() >= 10.0);
+    }
+}
