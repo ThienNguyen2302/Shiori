@@ -48,7 +48,6 @@ const MAX_VISIBLE_WARNINGS: usize = 24;
 const TREE_INDENT: f32 = 16.0;
 const ERROR_COLOR: egui::Color32 = theme::ERROR;
 const SPLIT_ROW_MIN_WIDTH: f32 = 760.0;
-const RESULTS_PAGINATION_WIDTH: f32 = 300.0;
 const SEARCH_MIN_WIDTH: f32 = 200.0;
 const SEARCH_MAX_WIDTH: f32 = 235.0;
 const CONSENT_COPY: &str = "Shiori indexes file metadata locally on this device only. \

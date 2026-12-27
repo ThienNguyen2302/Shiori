@@ -26,7 +26,7 @@ fn draw_tree_guides(ui: &egui::Ui, rect: egui::Rect, depth: usize, marker_left: 
     let painter = ui.painter().with_clip_rect(rect);
     let pixels_per_point = ui.ctx().pixels_per_point();
     let align = |value: f32| (value * pixels_per_point).round() / pixels_per_point;
-    let stroke = egui::Stroke::new(1.0, TREE_GUIDE_COLOR);
+    let stroke = egui::Stroke::new(1.0_f32, TREE_GUIDE_COLOR);
 
     let end_x = ((marker_left * pixels_per_point).ceil() - 1.0) / pixels_per_point;
     let mut last_x = None;
@@ -109,7 +109,7 @@ pub(super) fn draw_results_toolbar(
     let rect = response.response.rect;
     ui.painter().line_segment(
         [rect.left_bottom(), rect.right_bottom()],
-        egui::Stroke::new(1.0, RESULTS_BORDER),
+        egui::Stroke::new(1.0_f32, RESULTS_BORDER),
     );
 }
 
@@ -121,7 +121,7 @@ fn draw_view_switch(
     egui::Frame::new()
         .fill(egui::Color32::from_rgb(226, 232, 240))
         .stroke(egui::Stroke::new(
-            1.0,
+            1.0_f32,
             egui::Color32::from_rgb(203, 213, 225),
         ))
         .corner_radius(egui::CornerRadius::same(8))
@@ -262,29 +262,27 @@ fn draw_folder_tree(
     let headers = results_headers(ResultsView::FolderTree, columns);
     let mut row_index = 0;
     let table_width = results_table_width(&widths);
+    let mut tree_context = TreeRenderContext {
+        state,
+        actions,
+        columns,
+        widths: &widths,
+        table_width,
+    };
     egui::Grid::new("shiori_folder_tree")
         .spacing([RESULTS_COLUMN_GAP, 0.0])
         .num_columns(widths.len())
         .show(ui, |ui| {
-            draw_grid_header(ui, &headers, &widths);
+            draw_grid_header(ui, &headers, tree_context.widths);
             for root in &roots {
-                draw_tree_node(
-                    ui,
-                    root,
-                    0,
-                    state,
-                    actions,
-                    columns,
-                    &widths,
-                    table_width,
-                    &mut row_index,
-                );
+                draw_tree_node(ui, root, 0, &mut tree_context, &mut row_index);
             }
         });
 }
 
 /// Collapses a chain of folders that contain only one subfolder and no files into one row,
 /// returning the combined label and the deepest folder in the chain.
+#[cfg(test)]
 pub(super) fn compact_folder_chain(node: &FolderTreeNode) -> (String, &FolderTreeNode) {
     let mut label = node.name.to_string_lossy().into_owned();
     let mut current = node;
@@ -348,27 +346,31 @@ fn folder_path_breadcrumb(path: &std::path::Path) -> String {
         .join(" > ")
 }
 
+struct TreeRenderContext<'a> {
+    state: &'a ApplicationState,
+    actions: &'a mut Vec<ApplicationAction>,
+    columns: ResultsColumns,
+    widths: &'a [f32],
+    table_width: f32,
+}
+
 fn draw_tree_node(
     ui: &mut egui::Ui,
     node: &FolderTreeNode,
     depth: usize,
-    state: &ApplicationState,
-    actions: &mut Vec<ApplicationAction>,
-    columns: ResultsColumns,
-    widths: &[f32],
-    table_width: f32,
+    context: &mut TreeRenderContext<'_>,
     row_index: &mut usize,
 ) {
     let label = node.name.to_string_lossy().into_owned();
-    let expanded = state.folder_is_expanded(&node.path);
+    let expanded = context.state.folder_is_expanded(&node.path);
     let style = results_row_style(
         ui,
-        table_width,
+        context.table_width,
         *row_index,
-        state.parent_filter_is(&node.path),
+        context.state.parent_filter_is(&node.path),
     );
     let mut column_index = 0;
-    draw_styled_cell(ui, widths[column_index], style, |cell_ui, rect| {
+    draw_styled_cell(ui, context.widths[column_index], style, |cell_ui, rect| {
         cell_ui.add_space(tree_indent(depth));
         let caret_response = cell_ui
             .add_sized(
@@ -380,7 +382,9 @@ fn draw_tree_node(
             )
             .on_hover_text(if expanded { "Collapse" } else { "Expand" });
         if caret_response.clicked() {
-            actions.push(ApplicationAction::ToggleTreeFolder(node.path.clone()));
+            context
+                .actions
+                .push(ApplicationAction::ToggleTreeFolder(node.path.clone()));
         }
         draw_tree_guides(cell_ui, rect, depth, caret_response.rect.left());
         cell_ui.add_space(4.0);
@@ -414,7 +418,9 @@ fn draw_tree_node(
             .inner;
         let response = path_tooltip(response, &folder_path_breadcrumb(&node.path));
         if response.clicked() {
-            actions.push(ApplicationAction::SelectTreeFolder(node.path.clone()));
+            context
+                .actions
+                .push(ApplicationAction::SelectTreeFolder(node.path.clone()));
         }
         cell_ui.allocate_ui_with_layout(
             egui::vec2(count_width, 22.0),
@@ -435,16 +441,16 @@ fn draw_tree_node(
     });
     column_index += 1;
 
-    if columns.show_size {
-        draw_styled_cell(ui, widths[column_index], style, |_, _| {});
+    if context.columns.show_size {
+        draw_styled_cell(ui, context.widths[column_index], style, |_, _| {});
         column_index += 1;
     }
-    if columns.show_modified {
-        draw_styled_cell(ui, widths[column_index], style, |_, _| {});
+    if context.columns.show_modified {
+        draw_styled_cell(ui, context.widths[column_index], style, |_, _| {});
         column_index += 1;
     }
-    if columns.show_type {
-        draw_styled_cell(ui, widths[column_index], style, |cell_ui, _| {
+    if context.columns.show_type {
+        draw_styled_cell(ui, context.widths[column_index], style, |cell_ui, _| {
             cell_ui.label(egui::RichText::new("Folder").color(RESULTS_MUTED));
         });
     }
@@ -455,42 +461,44 @@ fn draw_tree_node(
         return;
     }
     for child in &node.folders {
-        draw_tree_node(
-            ui,
-            child,
-            depth + 1,
-            state,
-            actions,
-            columns,
-            widths,
-            table_width,
-            row_index,
-        );
+        draw_tree_node(ui, child, depth + 1, context, row_index);
     }
     for entry in &node.files {
-        let style = results_row_style(ui, table_width, *row_index, state.result_selected(entry));
-        let indent = tree_indent(depth + 1);
+        let style = results_row_style(
+            ui,
+            context.table_width,
+            *row_index,
+            context.state.result_selected(entry),
+        );
         draw_file_name_cell(
             ui,
             entry,
-            widths[0],
-            indent,
+            context.widths[0],
             depth + 1,
             style,
-            state,
-            actions,
+            context.state,
+            context.actions,
         );
         let mut column_index = 1;
-        draw_metadata_cells(ui, entry, columns, widths, &mut column_index, style);
+        draw_metadata_cells(
+            ui,
+            entry,
+            context.columns,
+            context.widths,
+            &mut column_index,
+            style,
+        );
         ui.end_row();
         *row_index += 1;
     }
-    if state.folder_has_more_files(&node.path) {
-        let style = results_row_style(ui, table_width, *row_index, false);
-        draw_styled_cell(ui, widths[0], style, |cell_ui, _| {
+    if context.state.folder_has_more_files(&node.path) {
+        let style = results_row_style(ui, context.table_width, *row_index, false);
+        draw_styled_cell(ui, context.widths[0], style, |cell_ui, _| {
             cell_ui.add_space(tree_indent(depth + 1));
             if cell_ui.small_button("Load more files").clicked() {
-                actions.push(ApplicationAction::LoadMoreFolderChildren(node.path.clone()));
+                context
+                    .actions
+                    .push(ApplicationAction::LoadMoreFolderChildren(node.path.clone()));
             }
         });
         ui.end_row();
@@ -516,7 +524,7 @@ fn draw_flat_list(
             for entry in &state.results {
                 let style =
                     results_row_style(ui, table_width, row_index, state.result_selected(entry));
-                draw_file_name_cell(ui, entry, widths[0], 0.0, 0, style, state, actions);
+                draw_file_name_cell(ui, entry, widths[0], 0, style, state, actions);
                 let mut column_index = 1;
                 if columns.show_folder {
                     let folder_width = widths[column_index];
@@ -541,14 +549,13 @@ fn draw_file_name_cell(
     ui: &mut egui::Ui,
     entry: &Entry,
     width: f32,
-    indent: f32,
     depth: usize,
     style: ResultsRowStyle,
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
     draw_styled_cell(ui, width, style, |cell_ui, rect| {
-        cell_ui.add_space(indent);
+        cell_ui.add_space(tree_indent(depth));
         let (marker, _) = cell_ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
         cell_ui
             .painter()

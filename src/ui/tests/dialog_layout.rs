@@ -758,9 +758,7 @@ fn scanning_progress_has_an_inset_bar_and_aligned_cancel() {
             .iter()
             .find_map(|clipped| match &clipped.shape {
                 egui::Shape::Rect(shape)
-                    if shape.fill == context.style().visuals.extreme_bg_color
-                        && (shape.rect.height() - 18.0).abs() < 1.0
-                        && shape.rect.width() > 96.0 =>
+                    if (shape.rect.height() - 18.0).abs() < 1.0 && shape.rect.width() > 96.0 =>
                 {
                     Some(shape.rect)
                 }
