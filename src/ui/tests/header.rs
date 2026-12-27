@@ -83,6 +83,51 @@ fn header_shortens_long_unicode_target_without_changing_state() {
 }
 
 #[test]
+fn shortened_header_target_shows_only_one_full_tooltip() {
+    let context = egui::Context::default();
+    crate::theme::apply(&context);
+    context.style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let mut state = initialized_state(Mode::Media);
+    let path = PathBuf::from(format!("C:\\{}\\終端.jpg", "長".repeat(80)));
+    let full = path.display().to_string();
+    state.scan_target = ScanTarget::Custom(path);
+    let (output, _) = render(&context, &state, true, 1280.0, vec![]);
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) if shape.galley.job.text.contains('…') => {
+                Some(shape.pos + egui::vec2(2.0, 2.0))
+            }
+            _ => None,
+        })
+        .expect("shortened target is visible");
+    let _ = render(
+        &context,
+        &state,
+        true,
+        1280.0,
+        vec![egui::Event::PointerMoved(pos)],
+    );
+    let (output, actions) = render(&context, &state, true, 1280.0, vec![]);
+    assert!(actions.is_empty());
+    let count = output
+        .shapes
+        .iter()
+        .filter(|clipped| {
+            matches!(
+                &clipped.shape,
+                egui::Shape::Text(shape) if shape.galley.job.text == full && !shape.galley.elided
+            )
+        })
+        .count();
+    assert_eq!(count, 1);
+}
+
+#[test]
 fn header_mode_click_dispatches_only_when_enabled() {
     for disabled in [false, true] {
         let context = egui::Context::default();

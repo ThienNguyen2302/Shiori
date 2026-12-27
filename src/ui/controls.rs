@@ -1,3 +1,4 @@
+use super::dialog_layout::{path_display_label, path_tooltip};
 use super::{
     category_label, draw_results, draw_results_toolbar, draw_warnings, mode_label, same_path,
     scan_menu, theme, ActiveJob, ApplicationAction, ApplicationState, Category, Mode, RepairAction,
@@ -391,15 +392,17 @@ fn draw_scan_group(
         ui.horizontal(|ui| {
             if controls_style::target_chip_visible(ui.ctx().screen_rect().width()) {
                 controls_style::target_chip_frame().show(ui, |ui| {
-                    ui.add_sized(
+                    let response = ui.add_sized(
                         [153.0, ui.spacing().interact_size.y],
-                        egui::Label::new(
-                            egui::RichText::new(target_text.as_str())
-                                .font(egui::FontId::monospace(11.0)),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(target_text.as_str());
+                        path_display_label(
+                            egui::Label::new(
+                                egui::RichText::new(target_text.as_str())
+                                    .font(egui::FontId::monospace(11.0)),
+                            )
+                            .truncate(),
+                        ),
+                    );
+                    path_tooltip(response, &target_text);
                 });
             }
 
@@ -451,11 +454,11 @@ fn draw_folder_scope_strip(
             .as_deref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "All folders".to_owned());
-        ui.add_sized(
+        let response = ui.add_sized(
             [150.0, ui.spacing().interact_size.y],
-            egui::Label::new(folder_label.clone()).truncate(),
-        )
-        .on_hover_text(folder_label);
+            path_display_label(egui::Label::new(folder_label.clone()).truncate()),
+        );
+        path_tooltip(response, &folder_label);
 
         if ui
             .add_enabled(

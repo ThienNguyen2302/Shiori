@@ -477,10 +477,12 @@ fn path_tooltip_keeps_complete_unicode_text_and_count_rows_are_stable() {
     );
     let (tooltip, actions) = render_dialogs_at(&context, &state, width, Vec::new(), 3.0);
     assert!(actions.is_empty());
-    assert!(tooltip.shapes.iter().any(|clipped| matches!(
+    let full_target = format!("Target: {path}");
+    let count = tooltip.shapes.iter().filter(|clipped| matches!(
         &clipped.shape,
-        egui::Shape::Text(shape) if shape.galley.job.text == format!("Target: {path}")
-    )));
+        egui::Shape::Text(shape) if shape.galley.job.text == full_target && !shape.galley.elided
+    )).count();
+    assert_eq!(count, 1);
 
     for viewport in WIDTHS {
         let rects: Vec<_> = [0, 999, 1_000_000, u64::MAX]
@@ -494,6 +496,62 @@ fn path_tooltip_keeps_complete_unicode_text_and_count_rows_are_stable() {
             assert!((rect.bottom() - rects[0].bottom()).abs() < 0.5);
         }
     }
+}
+
+#[test]
+fn tall_path_first_popup_frame_has_no_empty_egui_tooltip() {
+    fn render_frame(
+        context: &egui::Context,
+        text: &str,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, egui::Rect, egui::Id) {
+        let mut rect = egui::Rect::NOTHING;
+        let mut id = egui::Id::NULL;
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(440.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = ui.label("Hover target");
+                    rect = response.rect;
+                    id = response.id;
+                    super::super::dialog_layout::path_tooltip(response, text);
+                });
+            },
+        );
+        (output, rect, id)
+    }
+
+    let context = egui::Context::default();
+    crate::theme::apply(&context);
+    let text = format!("C:\\{}", "long-directory\\".repeat(500));
+    let (_, target_rect, target_id) = render_frame(&context, &text, 1.0, vec![]);
+    let pos = target_rect.center();
+    let _ = render_frame(&context, &text, 2.0, vec![egui::Event::PointerMoved(pos)]);
+    let (popup_frame, _, _) = render_frame(&context, &text, 3.0, vec![]);
+    assert_eq!(
+        popup_frame
+            .shapes
+            .iter()
+            .filter(|clipped| matches!(
+                &clipped.shape,
+                egui::Shape::Text(shape) if shape.galley.job.text == text
+            ))
+            .count(),
+        1
+    );
+    let _ = render_frame(&context, &text, 3.1, vec![]);
+    assert!(!egui::containers::popup::was_tooltip_open_last_frame(
+        &context, target_id
+    ));
 }
 
 #[test]

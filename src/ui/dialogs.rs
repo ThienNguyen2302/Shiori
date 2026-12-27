@@ -1,5 +1,6 @@
 use super::dialog_layout::{
-    dialog_max_width, path_label, path_tooltip, stable_count_label, wrapped_label,
+    dialog_max_width, path_display_label, path_label, path_tooltip, stable_count_label,
+    wrapped_label,
 };
 use super::{
     mode_label, ActiveJob, AdminStatus, ApplicationAction, ApplicationState, Mode, ScanScope,
@@ -136,13 +137,15 @@ pub(super) fn draw_top_bar(
                             .show(ui, |ui| {
                                 ui.add_sized(
                                     [chip_width - 18.0, 18.0],
-                                    egui::Label::new(
-                                        egui::RichText::new(&shortened)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(egui::Color32::from_rgb(51, 65, 85)),
-                                    )
-                                    .truncate(),
+                                    path_display_label(
+                                        egui::Label::new(
+                                            egui::RichText::new(&shortened)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(51, 65, 85)),
+                                        )
+                                        .truncate(),
+                                    ),
                                 );
                             })
                             .response,
@@ -426,8 +429,8 @@ pub(super) fn draw_status_bar(
                 text
             };
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(text).truncate())
-                    .on_hover_text(state.status_message.as_str());
+                let response = ui.add(path_display_label(egui::Label::new(text).truncate()));
+                path_tooltip(response, state.status_message.as_str());
             });
         }
     });

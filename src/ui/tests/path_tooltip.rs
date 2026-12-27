@@ -145,6 +145,33 @@ fn path_tooltip_shows_complete_paths_and_breadcrumbs_in_both_views() {
 }
 
 #[test]
+fn truncated_folder_cell_has_only_one_full_path_tooltip() {
+    let width = 900.0;
+    let state = long_state(ResultsView::FlatList, 60);
+    let folder = state.results[0].parent_folder.display().to_string();
+    let context = egui::Context::default();
+    crate::theme::apply(&context);
+
+    let (output, _) = hovered(&context, &state, width, &folder);
+    let tooltip_shapes = output
+        .shapes
+        .iter()
+        .filter(|clipped| {
+            matches!(
+                &clipped.shape,
+                egui::Shape::Text(shape)
+                    if shape.galley.job.text == folder && !shape.galley.elided
+            )
+        })
+        .count();
+    assert_eq!(
+        tooltip_shapes, 1,
+        "there must be exactly one full-path tooltip"
+    );
+    assert_tooltip_bounds(&output, &folder, width);
+}
+
+#[test]
 fn path_tooltip_stays_on_screen_near_right_edge() {
     let width = 440.0;
     let state = long_state(ResultsView::FlatList, 60);
@@ -200,6 +227,18 @@ fn path_tooltip_tall_content_scrolls_with_pointer_over_popup() {
     let context = egui::Context::default();
     crate::theme::apply(&context);
     let (output, _) = hovered(&context, &state, width, &file.file_name.to_string_lossy());
+    let full_shapes = output
+        .shapes
+        .iter()
+        .filter(|clipped| {
+            matches!(
+                &clipped.shape,
+                egui::Shape::Text(shape)
+                    if shape.galley.job.text == full && !shape.galley.elided
+            )
+        })
+        .count();
+    assert_eq!(full_shapes, 1, "tall hover must show one complete path");
     let clipped = tooltip(&output, &full);
     let egui::Shape::Text(shape) = &clipped.shape else {
         unreachable!()
@@ -244,6 +283,20 @@ fn path_tooltip_tall_content_scrolls_with_pointer_over_popup() {
         clipped.clip_rect.contains_rect(last),
         "last row must be visible after scrolling"
     );
+
+    let _ = render_at_time(
+        &context,
+        &state,
+        width,
+        vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0))],
+        Some(7.1),
+    );
+    let (output, actions) = render_at_time(&context, &state, width, Vec::new(), Some(8.0));
+    assert!(actions.is_empty());
+    assert!(!output.shapes.iter().any(|clipped| matches!(
+        &clipped.shape,
+        egui::Shape::Text(shape) if shape.galley.job.text == full && !shape.galley.elided
+    )));
 }
 
 #[test]

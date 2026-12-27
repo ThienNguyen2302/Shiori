@@ -2,9 +2,8 @@ pub(super) fn dialog_max_width(viewport_width: f32) -> f32 {
     (viewport_width - 32.0).clamp(0.0, 480.0)
 }
 
-fn wrapped_job(ui: &egui::Ui, text: &str, width: f32) -> egui::text::LayoutJob {
-    let font_id = ui
-        .style()
+fn wrapped_job_with_style(style: &egui::Style, text: &str, width: f32) -> egui::text::LayoutJob {
+    let font_id = style
         .text_styles
         .get(&egui::TextStyle::Body)
         .cloned()
@@ -13,11 +12,42 @@ fn wrapped_job(ui: &egui::Ui, text: &str, width: f32) -> egui::text::LayoutJob {
     job.append(
         text,
         0.0,
-        egui::TextFormat::simple(font_id, ui.visuals().text_color()),
+        egui::TextFormat::simple(font_id, style.visuals.text_color()),
     );
     job.wrap.max_width = width.max(1.0);
     job.wrap.break_anywhere = true;
     job
+}
+
+fn wrapped_job(ui: &egui::Ui, text: &str, width: f32) -> egui::text::LayoutJob {
+    wrapped_job_with_style(ui.style(), text, width)
+}
+
+pub(super) fn path_display_label(label: egui::Label) -> impl egui::Widget {
+    move |ui: &mut egui::Ui| {
+        let (pos, galley, response) = label.layout_in_ui(ui);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), galley.text())
+        });
+        if ui.is_rect_visible(response.rect) {
+            let color = ui.visuals().text_color();
+            let underline = if response.has_focus() || response.highlighted() {
+                egui::Stroke::new(1.0, color)
+            } else {
+                egui::Stroke::NONE
+            };
+            if ui.style().interaction.selectable_labels {
+                egui::text_selection::LabelSelectionState::label_text_selection(
+                    ui, &response, pos, galley, color, underline,
+                );
+            } else {
+                ui.painter().add(
+                    egui::epaint::TextShape::new(pos, galley, color).with_underline(underline),
+                );
+            }
+        }
+        response
+    }
 }
 
 fn path_preview(ui: &egui::Ui, text: &str, width: f32) -> egui::text::LayoutJob {
@@ -93,6 +123,19 @@ pub(super) fn path_tooltip(response: egui::Response, text: &str) -> egui::Respon
     let ctx = response.ctx.clone();
     let screen = ctx.screen_rect();
     let id = response.id.with("scrollable-path-tooltip");
+    let width = (dialog_max_width(screen.width()) - 16.0).max(1.0);
+    let job = wrapped_job_with_style(&ctx.style(), text, width);
+    let height = ctx.fonts(|fonts| fonts.layout_job(job).size().y);
+    if height <= (screen.height() - 48.0).max(0.0) {
+        ctx.data_mut(|data| data.remove::<egui::Rect>(id));
+        response.clone().on_hover_ui(|ui| {
+            ui.set_max_width(width);
+            let job = wrapped_job(ui, text, ui.available_width());
+            ui.add(egui::Label::new(job).wrap());
+        });
+        return response;
+    }
+
     let pointer = ctx.input(|input| input.pointer.hover_pos());
     let pointer_action_on_response = pointer.is_some_and(|pos| {
         response.rect.contains(pos)
@@ -107,17 +150,19 @@ pub(super) fn path_tooltip(response: egui::Response, text: &str) -> egui::Respon
     if pointer_action_on_response {
         open = false;
     }
-    if !open && !pointer_action_on_response {
-        response.clone().on_hover_ui(|ui| {
-            ui.set_max_width((dialog_max_width(screen.width()) - 16.0).max(0.0));
-            let job = wrapped_job(ui, text, ui.available_width());
-            let height = ui.fonts(|fonts| fonts.layout_job(job.clone()).size().y);
-            if height > (screen.height() - 48.0).max(0.0) {
-                open = true;
-            } else {
-                ui.add(egui::Label::new(job).wrap());
-            }
+    if !open && !pointer_action_on_response && response.hovered() {
+        let delay = ctx.style().interaction.tooltip_delay;
+        let (still_for, since_click) = ctx.input(|input| {
+            (
+                input.pointer.time_since_last_movement(),
+                input.pointer.time_since_last_click(),
+            )
         });
+        if still_for >= delay && since_click >= delay {
+            open = true;
+        } else {
+            ctx.request_repaint_after_secs((delay - still_for.min(since_click)).max(0.0));
+        }
     }
     if open {
         let above = (response.rect.top() - screen.top() - 20.0).max(0.0);

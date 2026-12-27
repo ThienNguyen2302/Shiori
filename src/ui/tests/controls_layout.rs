@@ -349,3 +349,55 @@ fn filter_controls_do_not_clip_at_the_right_edge() {
         );
     }
 }
+
+#[test]
+fn target_and_folder_scope_each_show_one_path_tooltip() {
+    let path = PathBuf::from(format!("C:\\Library\\{}", "long-folder".repeat(12)));
+    let full = path.display().to_string();
+    for target_index in 0..2 {
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        context.style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut state = initialized_state(Mode::Media);
+        state.scan_target = ScanTarget::Custom(path.clone());
+        state.parent_filter = Some(path.clone());
+        let (output, _) = render(&context, &state, 1280.0, vec![]);
+        let mut positions: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.job.text == full => Some(shape.pos),
+                _ => None,
+            })
+            .collect();
+        positions.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert_eq!(positions.len(), 2, "both inline paths must be present");
+        let pos = positions[target_index] + egui::vec2(2.0, 2.0);
+        let _ = render(
+            &context,
+            &state,
+            1280.0,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        let (output, actions) = render(&context, &state, 1280.0, vec![]);
+        assert!(actions.is_empty());
+        let tooltip_count = output
+            .shapes
+            .iter()
+            .filter(|clipped| {
+                matches!(
+                    &clipped.shape,
+                    egui::Shape::Text(shape)
+                        if shape.galley.job.text == full && !shape.galley.elided
+                )
+            })
+            .count();
+        assert_eq!(
+            tooltip_count, 1,
+            "chip {target_index} must show one tooltip"
+        );
+    }
+}
