@@ -526,9 +526,11 @@ fn draw_scan_menu_item(ui: &mut egui::Ui, item: &ScanMenuItem) -> bool {
         )
     });
     let response = response.inner;
-    if let Some(hint) = &item.hint {
-        response.clone().on_hover_text(hint);
-    }
+    let response = if let Some(hint) = &item.hint {
+        path_tooltip(response, hint)
+    } else {
+        response
+    };
     response.clicked()
 }
 
@@ -561,13 +563,16 @@ fn draw_worker_controls(
                 "Scanning {} mode in {scope}: {count} entries/directories visited.",
                 mode_label(*mode)
             ));
-            ui.label(format!(
+            let directory = current_directory
+                .as_deref()
+                .map(|path| path.display().to_string());
+            let response = ui.add(path_display_label(egui::Label::new(format!(
                 "Current directory: {}",
-                current_directory
-                    .as_deref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "starting".to_owned())
-            ));
+                directory.as_deref().unwrap_or("starting")
+            ))));
+            if let Some(directory) = &directory {
+                path_tooltip(response, directory);
+            }
         }
         Some(ActiveJob::Repair {
             mode,
@@ -575,7 +580,7 @@ fn draw_worker_controls(
             path,
             cancel_requested,
         }) => {
-            ui.label(match action {
+            let response = ui.add(path_display_label(egui::Label::new(match action {
                 RepairAction::OpenFile => {
                     format!(
                         "Opening {} file and repairing if needed: {}",
@@ -598,7 +603,8 @@ fn draw_worker_controls(
                     )
                 }
                 RepairAction::OpenFolder => format!("Opening folder: {}", path.display()),
-            });
+            })));
+            path_tooltip(response, &path.display().to_string());
             if ui
                 .add_enabled(!*cancel_requested, egui::Button::new("Cancel open/repair"))
                 .clicked()
@@ -607,5 +613,120 @@ fn draw_worker_controls(
             }
         }
         None => {}
+    }
+}
+
+#[cfg(all(test, windows))]
+mod path_tooltip_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn render(
+        context: &egui::Context,
+        state: &ApplicationState,
+        menu_item: Option<&ScanMenuItem>,
+        width: f32,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> egui::FullOutput {
+        context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.0),
+                )),
+                events,
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(item) = menu_item {
+                        assert!(!draw_scan_menu_item(ui, item));
+                    } else {
+                        let mut actions = Vec::new();
+                        draw_worker_controls(ui, state, &mut actions);
+                        assert!(actions.is_empty());
+                    }
+                });
+            },
+        )
+    }
+
+    #[test]
+    fn worker_and_scan_menu_paths_show_one_full_tooltip() {
+        let path = PathBuf::from("C:\\Library\\旅行-folder\\photo.jpg");
+        let full = path.display().to_string();
+        let mut state = ApplicationState::new(true, vec![], vec![], [true, false]);
+        let menu = scan_menu::scan_menu_items(
+            &crate::scan_target::ScanTarget::Custom(path.clone()),
+            false,
+        );
+        for (width, case) in [440.0, 900.0]
+            .into_iter()
+            .flat_map(|width| (0..6).map(move |case| (width, case)))
+        {
+            state.active_job = match case {
+                0 => Some(ActiveJob::Scan {
+                    mode: Mode::Media,
+                    kind: ScanKind::Full,
+                    scopes: vec![],
+                    count: 0,
+                    current_directory: Some(path.clone()),
+                    cancel_requested: false,
+                }),
+                1..=4 => Some(ActiveJob::Repair {
+                    mode: Mode::Media,
+                    action: [
+                        RepairAction::OpenFile,
+                        RepairAction::OpenWith,
+                        RepairAction::OpenContainingFolder,
+                        RepairAction::OpenFolder,
+                    ][case - 1],
+                    path: path.clone(),
+                    cancel_requested: false,
+                }),
+                _ => None,
+            };
+            let item = (case == 5).then_some(&menu[0]);
+            let context = egui::Context::default();
+            crate::theme::apply(&context);
+            context.style_mut(|style| {
+                style.interaction.tooltip_delay = 0.0;
+                style.interaction.show_tooltips_only_when_still = false;
+            });
+            let output = render(&context, &state, item, width, vec![], 1.0);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(shape) if shape.galley.job.text.contains(&full) => {
+                        Some(shape.pos + egui::vec2(4.0, 4.0))
+                    }
+                    _ => None,
+                })
+                .expect("inline path is drawn");
+            let _ = render(
+                &context,
+                &state,
+                item,
+                width,
+                vec![egui::Event::PointerMoved(pos)],
+                2.0,
+            );
+            let output = render(&context, &state, item, width, vec![], 3.0);
+            let tooltips = output
+                .shapes
+                .iter()
+                .filter(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Text(shape)
+                            if shape.galley.job.text == full && !shape.galley.elided)
+                })
+                .count();
+            assert_eq!(
+                tooltips, 1,
+                "case {case} at width {width} must show exactly one complete tooltip"
+            );
+        }
     }
 }
