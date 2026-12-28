@@ -69,10 +69,9 @@ pub(super) fn draw_top_bar(
             egui::vec2(controls_width, 28.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                draw_header_icon(ui);
-                ui.label(egui::RichText::new("Shiori").size(16.0).strong());
+                // Keep later widget IDs stable while removing the branding and divider widgets.
+                ui.skip_ahead_auto_ids(if show_modes { 3 } else { 2 });
                 if show_modes {
-                    ui.separator();
                     egui::Frame::new()
                         .fill(egui::Color32::from_rgb(241, 245, 249))
                         .stroke(egui::Stroke::new(
@@ -165,34 +164,6 @@ fn shorten_header_target(target: &str) -> String {
     let start: String = target.chars().take(16).collect();
     let end: String = target.chars().skip(count - 16).collect();
     format!("{start}…{end}")
-}
-
-fn draw_header_icon(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-    ui.painter()
-        .rect_filled(rect, 8.0, egui::Color32::from_rgb(15, 23, 42));
-    let p = rect.min + egui::vec2(6.0, 6.0);
-    let stroke = egui::Stroke::new(1.4_f32, egui::Color32::WHITE);
-    ui.painter().line_segment(
-        [p + egui::vec2(3.0, 2.0), p + egui::vec2(14.0, 2.0)],
-        stroke,
-    );
-    ui.painter().line_segment(
-        [p + egui::vec2(14.0, 2.0), p + egui::vec2(14.0, 15.0)],
-        stroke,
-    );
-    ui.painter().line_segment(
-        [p + egui::vec2(3.0, 2.0), p + egui::vec2(3.0, 14.0)],
-        stroke,
-    );
-    ui.painter().line_segment(
-        [p + egui::vec2(3.0, 11.0), p + egui::vec2(14.0, 11.0)],
-        stroke,
-    );
-    ui.painter().line_segment(
-        [p + egui::vec2(3.0, 14.0), p + egui::vec2(14.0, 15.0)],
-        stroke,
-    );
 }
 
 pub(super) fn draw_scan_confirmation(

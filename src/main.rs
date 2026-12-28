@@ -1,3 +1,13 @@
+fn shiori_icon_data() -> Result<egui::IconData, image::ImageError> {
+    let rgba = image::load_from_memory(include_bytes!("../images/shiori.png"))?.into_rgba8();
+
+    Ok(egui::IconData {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+    })
+}
+
 fn main() -> eframe::Result<()> {
     let admin_status = shiori::ui::AdminStatus::from_detection(shiori::admin::is_elevated());
     let startup = match shiori::admin::parse_scan_handoff_args(std::env::args_os().skip(1)) {
@@ -40,12 +50,30 @@ fn main() -> eframe::Result<()> {
         },
     };
 
+    let icon = shiori_icon_data().map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
+    let mut options = eframe::NativeOptions::default();
+    options.viewport = options.viewport.with_icon(icon);
+
     eframe::run_native(
         "Shiori",
-        eframe::NativeOptions::default(),
+        options,
         Box::new(move |creation_context| {
             shiori::theme::apply(&creation_context.egui_ctx);
             Ok(Box::new(shiori::ui::App::new(startup, admin_status)))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shiori_icon_data;
+
+    #[test]
+    fn embedded_shiori_icon_has_transparent_rgba_pixels() {
+        let icon = shiori_icon_data().expect("embedded Shiori icon should decode");
+
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert!(icon.rgba.iter().skip(3).step_by(4).any(|&alpha| alpha == 0));
+    }
 }
