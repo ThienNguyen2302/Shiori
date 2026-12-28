@@ -49,23 +49,47 @@ fn header_shows_target_and_hides_caption_at_narrow_width() {
         &clipped.shape,
         egui::Shape::Rect(rect) if rect.fill == crate::theme::ACCENT
     )));
-    let wide_title = text_position(&wide, "Shiori").unwrap();
+    let wide_controls = text_position(&wide, "Docs").unwrap();
     let wide_target = text_position(&wide, "All available drives").unwrap();
     assert!(
-        (wide_title.y - wide_target.y).abs() < 12.0,
-        "wide title at {wide_title:?}, target at {wide_target:?}"
+        (wide_controls.y - wide_target.y).abs() < 12.0,
+        "wide controls at {wide_controls:?}, target at {wide_target:?}"
     );
 
     let (narrow, _) = render(&context, &state, true, 440.0, vec![]);
     assert!(text_position(&narrow, "Active scan target:").is_none());
     assert!(text_position(&narrow, "All available drives").is_some());
-    let narrow_title = text_position(&narrow, "Shiori").unwrap();
+    let narrow_controls = text_position(&narrow, "Docs").unwrap();
     let narrow_target = text_position(&narrow, "All available drives").unwrap();
-    assert!(narrow_target.y > narrow_title.y + 12.0);
+    assert!((narrow_target.y - narrow_controls.y).abs() < 12.0);
 
     let (failed, _) = render(&context, &state, false, 1280.0, vec![]);
     assert!(text_position(&failed, "Active scan target:").is_none());
     assert!(text_position(&failed, "All available drives").is_none());
+}
+
+#[test]
+fn duplicate_branding_spacing_is_removed_without_changing_widget_order() {
+    let context = egui::Context::default();
+    crate::theme::apply(&context);
+    let state = initialized_state(Mode::Media);
+
+    let (output, _) = render(&context, &state, true, 1280.0, vec![]);
+    let docs = text_position(&output, "Docs").expect("mode control remains visible");
+    let target =
+        text_position(&output, "All available drives").expect("scan target remains visible");
+    assert!(docs.x < 188.71875);
+    assert!(target.x < 465.65625);
+
+    assert!(!output.shapes.iter().any(|clipped| matches!(
+        &clipped.shape,
+        egui::Shape::Text(shape) if shape.galley.job.text == "Shiori"
+    )));
+    assert!(!output.shapes.iter().any(|clipped| matches!(
+        &clipped.shape,
+        egui::Shape::Rect(rect)
+            if rect.fill == egui::Color32::from_rgb(15, 23, 42)
+    )));
 }
 
 #[test]
