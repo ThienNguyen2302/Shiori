@@ -7,6 +7,7 @@ edition = "2021"
 directories = "=6.0.0"
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow"] }
 egui = "=0.31.1"
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
 jwalk = "=0.8.1"
 rusqlite = { version = "=0.34.0", features = ["bundled"] }
 
@@ -16,6 +17,9 @@ windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Secu
 
 [dev-dependencies]
 tempfile = "=3.19.1"
+
+[build-dependencies]
+winres = "=0.1.12"
 
 [target.'cfg(not(windows))'.dependencies]
 opener = "=0.7.2"
