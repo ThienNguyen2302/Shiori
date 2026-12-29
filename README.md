@@ -1,8 +1,24 @@
-# Shiori
+<h1 align="center">
+  <img src="images/shiori.png" alt="Shiori" width="96">
+  <br>
+  Shiori
+</h1>
 
-Shiori is a native Windows file indexer and quick launcher written in Rust. It
-indexes supported file metadata locally, provides indexed search and filters,
-and opens files or containing folders with the OS default applications.
+<p align="center">
+  <a href="#download"><b>Download</b></a>
+  &nbsp;·&nbsp;
+  <a href="#build-and-run">Build</a>
+  &nbsp;·&nbsp;
+  <a href="#using-shiori">Usage</a>
+  &nbsp;·&nbsp;
+  <a href="#license">License</a>
+</p>
+
+<p align="center">
+  A native Windows file indexer and quick launcher written in Rust. Shiori indexes
+  supported file metadata locally, provides indexed search and filters, and opens
+  files or containing folders with the OS default applications.
+</p>
 
 ## Requirements
 
@@ -10,6 +26,18 @@ and opens files or containing folders with the OS default applications.
 - Rust stable with Cargo and the MSVC toolchain
 - Visual Studio C++ Build Tools with the Windows SDK for the MSVC linker and
   native dependencies
+
+## Download
+
+**[Download the latest installer](dist/Shiori-Setup-0.1.0-beta.exe)** · built from
+`target\release\shiori.exe` via Inno Setup 6.
+
+> The installer packages only `target\release\shiori.exe` and is written to
+> `dist\Shiori-Setup-0.1.0-beta.exe`. The generated `dist\` directory is ignored
+> by Git. The installer lets users choose an installation folder, creates a
+> Start Menu shortcut, and offers an optional Desktop shortcut. Run the
+> downloaded `.exe` and follow the wizard; Shiori launches without a console
+> window in release builds.
 
 ## Build and run
 
@@ -234,6 +262,12 @@ The toolbar's Previous/Next controls and page summary appear only in Flat List.
   Open containing folder.
 
 ### Opening files
+
+## License
+
+Shiori is released under the terms of its repository license. See [LICENSE](LICENSE)
+if present. Third-party notices are governed by their respective licenses.
+
 
 **Open** first launches the OS default application. If Windows reports that no
 application is associated with the file type, Shiori shows the Windows
