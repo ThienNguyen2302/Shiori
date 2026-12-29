@@ -263,10 +263,18 @@ The toolbar's Previous/Next controls and page summary appear only in Flat List.
 
 ### Opening files
 
+## Contributing
+
+Issues, comments, and pull requests are welcome. By submitting a contribution,
+you agree it is licensed under the same non-commercial terms as the project
+(see [LICENSE](LICENSE)). Commercial use of the project or any derivative work
+requires the copyright holder's written permission.
+
 ## License
 
-Shiori is released under the terms of its repository license. See [LICENSE](LICENSE)
-if present. Third-party notices are governed by their respective licenses.
+Shiori is released under a custom non-commercial license. See [LICENSE](LICENSE).
+Commercial use, redistribution, or derivative works require the explicit written
+permission of the copyright holder.
 
 
 **Open** first launches the OS default application. If Windows reports that no
