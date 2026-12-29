@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 fn shiori_icon_data() -> Result<egui::IconData, image::ImageError> {
     let rgba = image::load_from_memory(include_bytes!("../images/shiori.png"))?.into_rgba8();
 

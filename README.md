@@ -1,8 +1,24 @@
-# Shiori
+<h1 align="center">
+  <img src="images/shiori.png" alt="Shiori" width="96">
+  <br>
+  Shiori
+</h1>
 
-Shiori is a native Windows file indexer and quick launcher written in Rust. It
-indexes supported file metadata locally, provides indexed search and filters,
-and opens files or containing folders with the OS default applications.
+<p align="center">
+  <a href="#download"><b>Download</b></a>
+  &nbsp;·&nbsp;
+  <a href="#build-and-run">Build</a>
+  &nbsp;·&nbsp;
+  <a href="#using-shiori">Usage</a>
+  &nbsp;·&nbsp;
+  <a href="#license">License</a>
+</p>
+
+<p align="center">
+  A native Windows file indexer and quick launcher written in Rust. Shiori indexes
+  supported file metadata locally, provides indexed search and filters, and opens
+  files or containing folders with the OS default applications.
+</p>
 
 ## Requirements
 
@@ -10,6 +26,18 @@ and opens files or containing folders with the OS default applications.
 - Rust stable with Cargo and the MSVC toolchain
 - Visual Studio C++ Build Tools with the Windows SDK for the MSVC linker and
   native dependencies
+
+## Download
+
+**[Download the latest installer](https://github.com/ThienNguyen2302/Shiori/releases/latest/download/Shiori-Setup-0.1.0-beta.exe)** · built from
+`target\release\shiori.exe` via Inno Setup 6.
+
+> The installer packages only `target\release\shiori.exe` and is written to
+> `dist\Shiori-Setup-0.1.0-beta.exe`. The generated `dist\` directory is ignored
+> by Git. The installer lets users choose an installation folder, creates a
+> Start Menu shortcut, and offers an optional Desktop shortcut. Run the
+> downloaded `.exe` and follow the wizard; Shiori launches without a console
+> window in release builds.
 
 ## Build and run
 
@@ -27,6 +55,33 @@ The executable is `target\release\shiori.exe`. Run it from PowerShell with:
 
 The release build bundles SQLite and produces a single executable; it does not
 need a separately installed SQLite DLL or a web runtime.
+
+## Build and publish the Windows installer
+
+Install Inno Setup 6, then from the repository root build the application and
+compile the installer:
+
+```powershell
+cargo build --release
+ISCC.exe installer.iss
+```
+
+If `ISCC.exe` is not on `PATH`, run it from its default 64-bit installation
+location instead:
+
+```powershell
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
+```
+
+The installer packages only `target\release\shiori.exe` and is written to
+`dist\Shiori-Setup-0.1.0-beta.exe`. The generated `dist\` directory is ignored
+by Git. The installer lets users choose an installation folder, creates a
+Start Menu shortcut, and offers an optional Desktop shortcut.
+
+To publish it, create or edit the GitHub Release for tag `v0.1.0-beta`, mark
+the release as a pre-release, upload
+`dist\Shiori-Setup-0.1.0-beta.exe` as a release asset, and publish/save the
+release.
 
 ## Local data and privacy
 
@@ -207,6 +262,20 @@ The toolbar's Previous/Next controls and page summary appear only in Flat List.
   Open containing folder.
 
 ### Opening files
+
+## Contributing
+
+Issues, comments, and pull requests are welcome. By submitting a contribution,
+you agree it is licensed under the same non-commercial terms as the project
+(see [LICENSE](LICENSE)). Commercial use of the project or any derivative work
+requires the copyright holder's written permission.
+
+## License
+
+Shiori is released under a custom non-commercial license. See [LICENSE](LICENSE).
+Commercial use, redistribution, or derivative works require the explicit written
+permission of the copyright holder.
+
 
 **Open** first launches the OS default application. If Windows reports that no
 application is associated with the file type, Shiori shows the Windows
