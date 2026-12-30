@@ -1,0 +1,4 @@
+# CODEOWNERS enforces owner review for Pull Requests on protected branches.
+# Additional reviewers can be added to the same line or per directory.
+
+* @ThienNguyen2302
