@@ -29,11 +29,11 @@
 
 ## Download
 
-**[Download the latest installer](https://github.com/ThienNguyen2302/Shiori/releases/latest/download/Shiori-Setup-0.1.0-beta.exe)** · built from
+**[Download the installer](https://github.com/ThienNguyen2302/Shiori/releases/latest/download/Shiori-Setup-0.0.1-beta.exe)** · built from
 `target\release\shiori.exe` via Inno Setup 6.
 
 > The installer packages only `target\release\shiori.exe` and is written to
-> `dist\Shiori-Setup-0.1.0-beta.exe`. The generated `dist\` directory is ignored
+> `dist\Shiori-Setup-0.0.1-beta.exe`. The generated `dist\` directory is ignored
 > by Git. The installer lets users choose an installation folder, creates a
 > Start Menu shortcut, and offers an optional Desktop shortcut. Run the
 > downloaded `.exe` and follow the wizard; Shiori launches without a console

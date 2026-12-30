@@ -1,5 +1,5 @@
 #define AppName "Shiori"
-#define AppVersion "0.1.0-beta"
+#define AppVersion "0.0.1-beta"
 
 [Setup]
 AppId={{D3F4713D-5787-4146-9D66-8E1AF58C2713}
