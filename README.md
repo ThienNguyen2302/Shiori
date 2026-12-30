@@ -29,7 +29,7 @@
 
 ## Download
 
-**[Download the installer](https://github.com/ThienNguyen2302/Shiori/releases/tag/v0.0.1-beta/Shiori-Setup-0.0.1-beta.exe)** · built from
+**[Download the installer](https://github.com/ThienNguyen2302/Shiori/releases/download/v0.0.1-beta/Shiori-Setup-0.0.1-beta.exe)** · built from
 `target\release\shiori.exe` via Inno Setup 6.
 
 > The installer packages only `target\release\shiori.exe` and is written to
