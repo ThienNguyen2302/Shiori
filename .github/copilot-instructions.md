@@ -100,3 +100,31 @@ The UI requires explicit consent before its initial scan. Consent copy must stat
 that indexing stays local, originals are not moved/modified/copied/uploaded,
 and selected drives are persisted only after confirmation.
 
+
+<!-- gortex:communities:start -->
+## Community Skills
+
+| Area | Description | Explore |
+|------|-------------|---------|
+| Ui 3 Dirs | 249 symbols | `analyze(operation:"communities", id:"community-39")` |
+| Ui Applicationstate | 128 symbols | `analyze(operation:"communities", id:"community-52")` |
+| Index 2 Dirs Open | 116 symbols | `analyze(operation:"communities", id:"community-53")` |
+| Ui 4 Dirs | 109 symbols | `analyze(operation:"communities", id:"community-54")` |
+| Index Failed | 103 symbols | `analyze(operation:"communities", id:"community-12")` |
+| Tests 1 Dirs | 95 symbols | `analyze(operation:"communities", id:"community-21")` |
+| Index 3 Dirs | 82 symbols | `analyze(operation:"communities", id:"community-5")` |
+| Index 2 Dirs Indexerror | 76 symbols | `analyze(operation:"communities", id:"community-6")` |
+| Tests Media Request | 73 symbols | `analyze(operation:"communities", id:"community-55")` |
+| Ui 1 Dirs | 63 symbols | `analyze(operation:"communities", id:"community-41")` |
+| Ui 2 Dirs Result Text Stays Inside Its Cl | 53 symbols | `analyze(operation:"communities", id:"community-50")` |
+| Ui Tests Render Dialogs | 47 symbols | `analyze(operation:"communities", id:"community-46")` |
+| Ui 2 Dirs New | 47 symbols | `analyze(operation:"communities", id:"community-34")` |
+| Ui Draw Folder Tree | 38 symbols | `analyze(operation:"communities", id:"community-40")` |
+| Ui Wrapped Job | 37 symbols | `analyze(operation:"communities", id:"community-36")` |
+| Ui Render At Time | 33 symbols | `analyze(operation:"communities", id:"community-49")` |
+| Render | 32 symbols | `analyze(operation:"communities", id:"community-0")` |
+| 1 Dirs | 26 symbols | `analyze(operation:"communities", id:"community-62")` |
+| Ui Draw Scan Group | 25 symbols | `analyze(operation:"communities", id:"community-43")` |
+| Index Reconcile Ref | 24 symbols | `analyze(operation:"communities", id:"community-4")` |
+
+<!-- gortex:communities:end -->
