@@ -1,7 +1,7 @@
 use super::{
     mode_label, path_key, same_path, set_path_membership, ActiveJob, ApplicationAction,
-    ApplicationEffect, ApplicationState, RepairAction, RepairRequest, ScanKind, ScanRequest,
-    ScanScope, ScanTarget, PAGE_SIZE,
+    ApplicationEffect, ApplicationState, RepairAction, RepairRequest, ResultsView, ScanKind,
+    ScanRequest, ScanScope, ScanTarget, PAGE_SIZE,
 };
 
 impl ApplicationState {
@@ -226,12 +226,15 @@ impl ApplicationState {
                 if self.requires_setup() || self.scan_controls_disabled() {
                     return;
                 }
-                let Some(parent) = self
-                    .selection
-                    .as_ref()
-                    .map(|entry| entry.parent_folder.clone())
-                else {
-                    self.set_status_error("Select a result before rescanning its folder.");
+                let selected_folder = (self.results_view == ResultsView::FolderTree)
+                    .then(|| self.parent_filter.clone())
+                    .flatten();
+                let Some(parent) = selected_folder.or_else(|| {
+                    self.selection
+                        .as_ref()
+                        .map(|entry| entry.parent_folder.clone())
+                }) else {
+                    self.set_status_error("Select a file or folder before rescanning.");
                     return;
                 };
                 let request = ScanRequest {

@@ -1,3 +1,4 @@
+use super::controls_style;
 use super::dialog_layout::{centered_empty_state, path_display_label, path_tooltip};
 use super::{
     build_folder_tree, category_label, draw_split_row, format_modified, format_size, page_summary,
@@ -11,7 +12,7 @@ use style::{
     RESULTS_COLUMN_GAP, RESULTS_MUTED, RESULTS_SURFACE, RESULTS_TEXT,
 };
 
-const RESULTS_TOOLBAR_RIGHT_WIDTH: f32 = 340.0;
+const RESULTS_TOOLBAR_RIGHT_WIDTH: f32 = 460.0;
 const TREE_INDENT_STEP: f32 = super::TREE_INDENT + 4.0;
 const TREE_GUIDE_COLOR: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
 
@@ -28,6 +29,8 @@ fn draw_tree_guides(ui: &egui::Ui, rect: egui::Rect, depth: usize, marker_left: 
     let align = |value: f32| (value * pixels_per_point).round() / pixels_per_point;
     let stroke = egui::Stroke::new(1.0_f32, TREE_GUIDE_COLOR);
 
+    let top_y = (rect.top() * pixels_per_point).ceil() / pixels_per_point;
+    let bottom_y = (rect.bottom() * pixels_per_point).floor() / pixels_per_point;
     let end_x = ((marker_left * pixels_per_point).ceil() - 1.0) / pixels_per_point;
     let mut last_x = None;
     for level in 0..depth {
@@ -35,13 +38,7 @@ fn draw_tree_guides(ui: &egui::Ui, rect: egui::Rect, depth: usize, marker_left: 
         if x >= end_x || last_x.is_some_and(|last| x <= last) {
             break;
         }
-        painter.line_segment(
-            [
-                egui::pos2(x, align(rect.top())),
-                egui::pos2(x, align(rect.bottom())),
-            ],
-            stroke,
-        );
+        painter.line_segment([egui::pos2(x, top_y), egui::pos2(x, bottom_y)], stroke);
         last_x = Some(x);
     }
     if let Some(x) = last_x {
@@ -64,46 +61,19 @@ pub(super) fn draw_results_toolbar(
                 actions,
                 RESULTS_TOOLBAR_RIGHT_WIDTH,
                 |ui, actions| {
-                    ui.horizontal_wrapped(|ui| {
+                    let draw_left_controls = |ui: &mut egui::Ui| {
                         draw_view_switch(ui, state, actions);
-                        if ui.ctx().screen_rect().width() >= 1024.0 {
-                            ui.separator();
+                        if state.results_view == ResultsView::FlatList {
+                            draw_pagination_controls(ui, state, actions);
                         }
-                        draw_results_actions(ui, state, actions);
-                    });
-                },
-                |ui, actions| {
-                    if state.results_view != ResultsView::FlatList {
-                        return;
+                    };
+                    if ui.available_width() < 560.0 {
+                        ui.vertical(draw_left_controls);
+                    } else {
+                        ui.horizontal_wrapped(draw_left_controls);
                     }
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.scope(|ui| {
-                            ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
-                            if ui
-                                .add_enabled(state.page_index > 0, egui::Button::new("Previous"))
-                                .clicked()
-                            {
-                                actions.push(ApplicationAction::PreviousPage);
-                            }
-                            ui.label(
-                                egui::RichText::new(page_summary(state))
-                                    .size(11.0)
-                                    .color(RESULTS_TEXT)
-                                    .monospace(),
-                            );
-                            if ui
-                                .add_enabled(
-                                    state.page_index < state.last_page_index(),
-                                    egui::Button::new("Next"),
-                                )
-                                .clicked()
-                            {
-                                actions.push(ApplicationAction::NextPage);
-                            }
-                        });
-                    });
                 },
+                |ui, actions| draw_results_actions(ui, state, actions),
             );
         });
     let rect = response.response.rect;
@@ -111,6 +81,40 @@ pub(super) fn draw_results_toolbar(
         [rect.left_bottom(), rect.right_bottom()],
         egui::Stroke::new(1.0_f32, RESULTS_BORDER),
     );
+}
+
+fn draw_pagination_controls(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.scope(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+            if ui
+                .add_enabled(state.page_index > 0, egui::Button::new("Previous"))
+                .clicked()
+            {
+                actions.push(ApplicationAction::PreviousPage);
+            }
+            ui.label(
+                egui::RichText::new(page_summary(state))
+                    .size(11.0)
+                    .color(RESULTS_TEXT)
+                    .monospace(),
+            );
+            if ui
+                .add_enabled(
+                    state.page_index < state.last_page_index(),
+                    egui::Button::new("Next"),
+                )
+                .clicked()
+            {
+                actions.push(ApplicationAction::NextPage);
+            }
+        });
+    });
 }
 
 fn draw_view_switch(
@@ -162,27 +166,77 @@ fn draw_results_actions(
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    let can_act = state.selection.is_some() && !state.scan_controls_disabled();
+    let folder_selected =
+        state.results_view == ResultsView::FolderTree && state.parent_filter.is_some();
+    let item_selected = folder_selected || state.selection.is_some();
+    let can_act = item_selected && !state.scan_controls_disabled();
     let can_rescan = can_act && state.pending_scan_target.is_none();
     ui.scope(|ui| {
         ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
-        for (label, action, enabled) in [
-            ("Open", ApplicationAction::OpenSelectedFile, can_act),
-            (
-                "Open containing folder",
-                ApplicationAction::OpenSelectedFolder,
-                can_act,
-            ),
-            (
-                "Rescan selected folder",
-                ApplicationAction::RequestFolderRescan,
-                can_rescan,
-            ),
-        ] {
-            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                actions.push(action);
+        ui.horizontal_wrapped(|ui| {
+            if folder_selected {
+                controls_style::primary_button_frame().show(ui, |ui| {
+                    if ui
+                        .add_enabled(
+                            can_act,
+                            egui::Button::new("Open selected folder").frame(false),
+                        )
+                        .clicked()
+                    {
+                        actions.push(ApplicationAction::OpenFilterFolder);
+                    }
+                });
+                controls_style::secondary_button_frame().show(ui, |ui| {
+                    if ui
+                        .add_enabled(
+                            can_rescan,
+                            egui::Button::new("Rescan selected folder").frame(false),
+                        )
+                        .clicked()
+                    {
+                        actions.push(ApplicationAction::RequestFolderRescan);
+                    }
+                });
+            } else {
+                controls_style::primary_button_frame().show(ui, |ui| {
+                    if ui
+                        .add_enabled(can_act, egui::Button::new("Open").frame(false))
+                        .clicked()
+                    {
+                        actions.push(ApplicationAction::OpenSelectedFile);
+                    }
+                });
+                controls_style::secondary_button_frame().show(ui, |ui| {
+                    if ui
+                        .add_enabled(
+                            can_act,
+                            egui::Button::new("Open containing folder").frame(false),
+                        )
+                        .clicked()
+                    {
+                        actions.push(ApplicationAction::OpenSelectedFolder);
+                    }
+                });
+                controls_style::secondary_button_frame().show(ui, |ui| {
+                    if ui
+                        .add_enabled(
+                            can_rescan,
+                            egui::Button::new("Rescan selected folder").frame(false),
+                        )
+                        .clicked()
+                    {
+                        actions.push(ApplicationAction::RequestFolderRescan);
+                    }
+                });
             }
-        }
+            if !item_selected {
+                ui.label(
+                    egui::RichText::new("Select a file or folder to enable actions.")
+                        .size(11.0)
+                        .color(RESULTS_MUTED),
+                );
+            }
+        });
     });
 }
 

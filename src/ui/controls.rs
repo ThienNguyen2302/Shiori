@@ -14,25 +14,29 @@ pub(super) fn draw_main(
 ) {
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let control_height = (ui.available_height() * 0.42)
-            .clamp(56.0, 210.0)
+        let compact = ui.available_width() < 600.0;
+        let height_fraction = if compact { 0.55 } else { 0.42 };
+        let maximum_height = if compact { 320.0 } else { 210.0 };
+        let control_height = (ui.available_height() * height_fraction)
+            .clamp(56.0, maximum_height)
             .min(ui.available_height());
         egui::ScrollArea::vertical()
             .id_salt("scan_controls")
             .max_height(control_height)
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                draw_scan_scope_row(ui, state, actions);
+                ui.add_space(controls_style::SECTION_GAP);
                 draw_scan_filter_bar(ui, state, actions);
                 draw_worker_controls(ui, state, actions);
             });
     });
+
     draw_warnings(ui, state);
     ui.add_space(4.0);
     draw_results_toolbar(ui, state, actions);
     ui.separator();
-    theme::card_frame().show(ui, |ui| {
-        draw_results(ui, state, actions);
-    });
+    theme::card_frame().show(ui, |ui| draw_results(ui, state, actions));
 }
 
 pub(super) fn draw_scan_filter_bar(
@@ -100,11 +104,21 @@ pub(super) fn draw_scan_filter_bar(
             );
         }
     });
-    ui.add_space(controls_style::SECTION_GAP);
-    draw_folder_scope_strip(ui, state, actions);
     if let Some(error) = &state.month_filter_error {
         ui.colored_label(ERROR_COLOR, error.as_str());
     }
+}
+
+fn draw_scan_scope_row(
+    ui: &mut egui::Ui,
+    state: &ApplicationState,
+    actions: &mut Vec<ApplicationAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = controls_style::GROUP_GAP;
+        draw_scan_group(ui, state, actions);
+        draw_folder_scope_strip(ui, state, actions);
+    });
 }
 
 fn filter_rows(available: f32, widths: [f32; 5]) -> Vec<Vec<usize>> {
@@ -198,7 +212,7 @@ fn draw_filter_group(
         1 => draw_type_group(ui, state, actions),
         2 => draw_drive_group(ui, state, actions),
         3 => draw_month_group(ui, state, actions),
-        4 => draw_action_group(ui, state, actions),
+        4 => draw_action_group(ui, actions),
         _ => unreachable!("filter group index is bounded by the layout"),
     }
 }
@@ -363,11 +377,7 @@ fn draw_month_group(
     });
 }
 
-fn draw_action_group(
-    ui: &mut egui::Ui,
-    state: &ApplicationState,
-    actions: &mut Vec<ApplicationAction>,
-) {
+fn draw_action_group(ui: &mut egui::Ui, actions: &mut Vec<ApplicationAction>) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = controls_style::FIELD_GAP;
         ui.scope(|ui| {
@@ -380,7 +390,6 @@ fn draw_action_group(
                 actions.push(ApplicationAction::ClearFilters);
             }
         });
-        draw_scan_group(ui, state, actions);
     });
 }
 
@@ -391,22 +400,22 @@ fn draw_scan_group(
 ) {
     let target_text = controls_style::target_chip_text(&state.scan_target);
     controls_style::scan_group_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            if controls_style::target_chip_visible(ui.ctx().screen_rect().width()) {
-                controls_style::target_chip_frame().show(ui, |ui| {
-                    let response = ui.add_sized(
-                        [153.0, ui.spacing().interact_size.y],
-                        path_display_label(
-                            egui::Label::new(
-                                egui::RichText::new(target_text.as_str())
-                                    .font(egui::FontId::monospace(11.0)),
-                            )
-                            .truncate(),
-                        ),
-                    );
-                    path_tooltip(response, &target_text);
-                });
-            }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = controls_style::FIELD_GAP;
+            ui.label(egui::RichText::new("Scan target").color(controls_style::SLATE_500));
+            controls_style::target_chip_frame().show(ui, |ui| {
+                let response = ui.add_sized(
+                    [153.0, ui.spacing().interact_size.y],
+                    path_display_label(
+                        egui::Label::new(
+                            egui::RichText::new(target_text.as_str())
+                                .font(egui::FontId::monospace(11.0)),
+                        )
+                        .truncate(),
+                    ),
+                );
+                path_tooltip(response, &target_text);
+            });
 
             theme::primary_scope(ui, |ui| {
                 let items =
@@ -450,47 +459,51 @@ fn draw_folder_scope_strip(
     state: &ApplicationState,
     actions: &mut Vec<ApplicationAction>,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        let folder_label = state
-            .parent_filter
-            .as_deref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "All folders".to_owned());
-        let response = ui.add_sized(
-            [150.0, ui.spacing().interact_size.y],
-            path_display_label(egui::Label::new(folder_label.clone()).truncate()),
-        );
-        path_tooltip(response, &folder_label);
+    controls_style::folder_filter_frame().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = controls_style::FIELD_GAP;
+            ui.label(egui::RichText::new("Results folder").color(controls_style::SLATE_500));
+            let folder_label = state
+                .parent_filter
+                .as_deref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "All folders".to_owned());
+            let response = ui.add_sized(
+                [120.0, ui.spacing().interact_size.y],
+                path_display_label(egui::Label::new(folder_label.clone()).truncate()),
+            );
+            path_tooltip(response, &folder_label);
 
-        if ui
-            .add_enabled(
-                state.selection.is_some() && !state.scan_controls_disabled(),
-                egui::Button::new("Use selected folder"),
-            )
-            .clicked()
-        {
-            if let Some(parent) = state
-                .selection
-                .as_ref()
-                .map(|entry| entry.parent_folder.clone())
-            {
-                actions.push(ApplicationAction::SetParentFilter(Some(parent)));
-            }
-        }
-        if state.parent_filter.is_some() {
             if ui
                 .add_enabled(
-                    !state.scan_controls_disabled(),
-                    egui::Button::new("Open folder"),
+                    state.selection.is_some() && !state.scan_controls_disabled(),
+                    egui::Button::new("Use selected folder"),
                 )
                 .clicked()
             {
-                actions.push(ApplicationAction::OpenFilterFolder);
+                if let Some(parent) = state
+                    .selection
+                    .as_ref()
+                    .map(|entry| entry.parent_folder.clone())
+                {
+                    actions.push(ApplicationAction::SetParentFilter(Some(parent)));
+                }
             }
-            if ui.button("Clear folder").clicked() {
-                actions.push(ApplicationAction::SetParentFilter(None));
+            if state.parent_filter.is_some() {
+                if ui
+                    .add_enabled(
+                        !state.scan_controls_disabled(),
+                        egui::Button::new("Open folder"),
+                    )
+                    .clicked()
+                {
+                    actions.push(ApplicationAction::OpenFilterFolder);
+                }
+                if ui.button("Clear folder").clicked() {
+                    actions.push(ApplicationAction::SetParentFilter(None));
+                }
             }
-        }
+        });
     });
 }
 

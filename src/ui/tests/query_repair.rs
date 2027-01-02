@@ -174,6 +174,29 @@ fn selected_folder_rescan_is_recursive_while_full_rescan_uses_available_drives()
 }
 
 #[test]
+fn selected_tree_folder_rescan_scans_that_folder_recursively() {
+    let mut state = initialized_state(Mode::Media);
+    let folder = PathBuf::from(r"C:\Photos\Trip");
+    state.results_view = ResultsView::FolderTree;
+    state.parent_filter = Some(folder.clone());
+    state.selection = Some(entry(
+        r"C:\Photos\previous-selection.jpg",
+        Mode::Media,
+        Category::Image,
+    ));
+
+    state.reduce(ApplicationAction::RequestFolderRescan);
+
+    let Some(ApplicationEffect::StartScan { request, .. }) = state.effects.first() else {
+        panic!("selected tree folder did not request a scan");
+    };
+    assert_eq!(
+        request.scopes,
+        vec![ScanScope::Recursive(folder)]
+    );
+}
+
+#[test]
 fn overlapping_scan_and_repair_actions_are_refused() {
     let mut state = initialized_state(Mode::Media);
     state.reduce(ApplicationAction::PageLoaded(QueryPage {

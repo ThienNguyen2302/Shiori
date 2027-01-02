@@ -465,6 +465,12 @@ fn toolbar_pagination_is_only_available_in_flat_list() {
 
         state.results_view = ResultsView::FlatList;
         let (output, _) = render(&context, &state, width, Vec::new());
+        if width == 1280.0 {
+            assert!(
+                text_position(&output, "Folder Tree").x < text_position(&output, "Open").x,
+                "view toggle stays left of contextual actions"
+            );
+        }
         for label in ["Previous", "Next", super::page_summary(&state).as_str()] {
             assert_eq!(text_positions(&output, label).len(), 1);
             assert!(
@@ -502,18 +508,18 @@ fn toolbar_actions_dispatch_only_when_enabled() {
         let state = initialized_state();
         let actions = click_text(&context, &state, 1280.0, label);
         match action {
-            0 => assert!(matches!(
-                actions.as_slice(),
-                [ApplicationAction::OpenSelectedFile]
-            )),
-            1 => assert!(matches!(
-                actions.as_slice(),
-                [ApplicationAction::OpenSelectedFolder]
-            )),
-            _ => assert!(matches!(
-                actions.as_slice(),
-                [ApplicationAction::RequestFolderRescan]
-            )),
+            0 => assert!(
+                matches!(actions.as_slice(), [ApplicationAction::OpenSelectedFile]),
+                "{label} dispatched {actions:?}"
+            ),
+            1 => assert!(
+                matches!(actions.as_slice(), [ApplicationAction::OpenSelectedFolder]),
+                "{label} dispatched {actions:?}"
+            ),
+            _ => assert!(
+                matches!(actions.as_slice(), [ApplicationAction::RequestFolderRescan]),
+                "{label} dispatched {actions:?}"
+            ),
         }
     }
 
@@ -530,6 +536,43 @@ fn toolbar_actions_dispatch_only_when_enabled() {
     state.scan_start_pending = false;
     state.pending_scan_target = Some(crate::scan_target::ScanTarget::All);
     assert!(click_text(&context, &state, 1280.0, "Rescan selected folder").is_empty());
+}
+
+#[test]
+fn folder_tree_selection_enables_folder_actions() {
+    let context = egui::Context::default();
+    crate::theme::apply(&context);
+    let mut state = initialized_state();
+    state.results_view = ResultsView::FolderTree;
+    state.selection = None;
+    state.parent_filter = Some(PathBuf::from(r"C:\Library\selected"));
+
+    assert!(matches!(
+        click_text(&context, &state, 1280.0, "Open selected folder").as_slice(),
+        [ApplicationAction::OpenFilterFolder]
+    ));
+    assert!(matches!(
+        click_text(&context, &state, 1280.0, "Rescan selected folder").as_slice(),
+        [ApplicationAction::RequestFolderRescan]
+    ));
+}
+
+#[test]
+fn toolbar_explains_when_no_result_item_is_selected() {
+    let context = egui::Context::default();
+    crate::theme::apply(&context);
+    let mut state = initialized_state();
+    state.selection = None;
+    state.parent_filter = None;
+
+    let (output, _) = render(&context, &state, 1280.0, Vec::new());
+    assert_eq!(
+        text_positions(&output, "Select a file or folder to enable actions.").len(),
+        1
+    );
+    for label in ["Open", "Open containing folder", "Rescan selected folder"] {
+        assert!(click_text(&context, &state, 1280.0, label).is_empty());
+    }
 }
 
 #[test]
@@ -699,7 +742,8 @@ fn folder_tree_short_names_align_left_and_guides_use_actual_marker_bounds() {
                         points
                             .iter()
                             .all(|point| clipped.clip_rect.contains(*point)),
-                        "guide extends outside the Name cell clip at {width}px"
+                        "guide {points:?} extends outside clip {:?} at {width}px",
+                        clipped.clip_rect
                     );
                 }
             }

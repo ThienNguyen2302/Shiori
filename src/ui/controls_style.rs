@@ -17,7 +17,7 @@ pub(super) const MONTH_INPUT_WIDTH: f32 = 30.0;
 pub(super) const GROUP_GAP: f32 = 8.0;
 // Gap between the parts inside one group, such as a label and its control.
 pub(super) const FIELD_GAP: f32 = 6.0;
-// Gap between the filter/scan row and the folder-scope strip.
+// Gap between the scan-scope tier and the filter tier.
 pub(super) const SECTION_GAP: f32 = 8.0;
 
 // Shared frame for every text input in Part 2: search, year, and month.
@@ -27,12 +27,6 @@ pub(super) fn input_frame() -> Frame {
         .stroke(Stroke::new(1.0_f32, SLATE_300))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(SEARCH_PADDING_X, 2))
-}
-
-const TARGET_CHIP_MIN_VIEWPORT: f32 = 768.0;
-
-pub(super) fn target_chip_visible(viewport_width: f32) -> bool {
-    viewport_width >= TARGET_CHIP_MIN_VIEWPORT
 }
 
 pub(super) fn target_chip_text(target: &ScanTarget) -> String {
@@ -54,6 +48,30 @@ pub(super) fn target_chip_frame() -> Frame {
     Frame::new()
         .fill(WHITE)
         .stroke(Stroke::new(1.0_f32, SLATE_200))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(6, 2))
+}
+
+pub(super) fn folder_filter_frame() -> Frame {
+    Frame::new()
+        .fill(SKY_50)
+        .stroke(Stroke::new(1.0_f32, SLATE_300))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(8, 4))
+}
+
+pub(super) fn primary_button_frame() -> Frame {
+    Frame::new()
+        .fill(SLATE_100)
+        .stroke(Stroke::new(1.0_f32, SLATE_200))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(6, 2))
+}
+
+pub(super) fn secondary_button_frame() -> Frame {
+    Frame::new()
+        .fill(WHITE)
+        .stroke(Stroke::new(1.0_f32, SLATE_300))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(6, 2))
 }
